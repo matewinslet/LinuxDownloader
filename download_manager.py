@@ -2510,7 +2510,32 @@ class FetchFormatsThread(QThread):
                         vsize if is_progressive else vsize + audio_bytes
                     )
 
+                # What yt-dlp will really download for each quality card —
+                # its default sort prefers AV1/VP9 over the fatter H.264 stream,
+                # so "biggest bitrate at this height" overstated sizes (~2.4x).
+                picks = {}
+                for _qid, _sub, _sz, cap in YouTubeDialog.QUALITIES:
+                    try:
+                        sel = ydl.build_format_selector(yt_video_format_spec(cap))
+                        chosen = next(iter(ydl._select_formats(formats, sel)), None)
+                    except Exception as e:
+                        print(f"[YT-FETCH] selector for {cap}p failed: {e}", flush=True)
+                        chosen = None
+                    if not chosen:
+                        continue
+                    parts = chosen.get('requested_formats') or [chosen]
+                    sizes = [_fmt_bytes(f) for f in parts]
+                    vpart = next((f for f in parts
+                                  if f.get('vcodec') not in (None, 'none')), chosen)
+                    picks[cap] = {
+                        'bytes':  sum(sizes) if all(sizes) else None,
+                        'height': vpart.get('height') or chosen.get('height'),
+                        'fps':    vpart.get('fps') or chosen.get('fps'),
+                        'codec':  _yt_codec_name(vpart.get('vcodec')),
+                    }
+
                 payload = {
+                    'picks':         picks,
                     'title':         title,
                     'channel':       info.get('uploader') or info.get('channel') or '',
                     'duration':      duration,
@@ -2530,6 +2555,26 @@ class FetchFormatsThread(QThread):
         except Exception as e:
             print(f"[YT-FETCH ERROR] {e}", flush=True)
             self.error.emit(str(e)[:200])
+
+
+def yt_video_format_spec(height=None):
+    """yt-dlp format spec for a video+audio download capped at ``height``.
+    Used for the download AND for the size/codec shown on the quality cards,
+    so the dialog always describes exactly the streams that get downloaded."""
+    if not height:
+        return "bestvideo+bestaudio/best"
+    return (f"bestvideo[height<={height}]+bestaudio/"
+            f"bestvideo[height<={height}]/best")
+
+
+def _yt_codec_name(vcodec):
+    v = (vcodec or "").lower()
+    for prefix, name in (("av01", "AV1"), ("vp09", "VP9"), ("vp9", "VP9"),
+                         ("avc", "H.264"), ("h264", "H.264"), ("hev", "HEVC"),
+                         ("hvc", "HEVC"), ("h265", "HEVC")):
+        if v.startswith(prefix):
+            return name
+    return v.split(".")[0].upper() if v and v != "none" else ""
 
 
 # ── YouTube download thread ──────────────────────────────────────────────────
@@ -2986,9 +3031,13 @@ class DownloaderDialogBase(QDialog):
 
         # Footer — populated by subclasses via footer_layout.
         self.footer = QWidget()
+        # Scoped to the footer itself — unscoped, the border-top cascaded onto
+        # the summary label and drew a short line above "Will download …".
+        self.footer.setObjectName("dlgFooter")
+        self.footer.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.footer.setStyleSheet(
-            f"background: {t['surface2']}; "
-            f"border-top: 1px solid {t['border']};"
+            f"#dlgFooter {{ background: {t['surface2']}; "
+            f"border-top: 1px solid {t['border']}; }}"
         )
         self.footer_layout = QHBoxLayout(self.footer)
         self.footer_layout.setContentsMargins(22, 14, 22, 14)
@@ -3004,10 +3053,16 @@ def _make_hero_band(parent, dark, icon_path, title, subtitle="", chip_label="",
     is vertically centred against the icon for a clean header-only look."""
     t = DIALOG_THEMES["dark" if dark else "light"]
     band = QWidget(parent)
+    # ID selector: an unscoped border-bottom cascades to every child QLabel and
+    # drew a stray underline beneath the title.
+    band.setObjectName("heroBand")
+    band.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
     band.setStyleSheet(f"""
-        background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-            stop:0 {accent_soft}, stop:0.75 transparent);
-        border-bottom: 1px solid {t['border']};
+        #heroBand {{
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 {accent_soft}, stop:0.75 transparent);
+            border-bottom: 1px solid {t['border']};
+        }}
     """)
     layout = QHBoxLayout(band)
     layout.setContentsMargins(22, 18, 22, 18)
@@ -4927,6 +4982,7 @@ class YouTubeDialog(DownloaderDialogBase):
         v.addWidget(size_lbl)
 
         card._title_lbl = title
+        card._sub_lbl   = sub_lbl
         card._size_lbl  = size_lbl
         card.clicked.connect(lambda qid=qid: self._select_quality(qid))
         return card
@@ -5061,6 +5117,16 @@ class YouTubeDialog(DownloaderDialogBase):
             return int(duration * kbps * 1000 / 8)
         return 0
 
+    def _card_bytes(self, h):
+        """Expected size for the quality card capped at ``h``: yt-dlp's real
+        pick when known, else the older closest-height estimate."""
+        pick = (getattr(self, '_picks', {}) or {}).get(h)
+        if pick and pick.get('bytes'):
+            return pick['bytes']
+        size_by_h = getattr(self, '_size_by_height', {}) or {}
+        matching = [hh for hh in size_by_h if hh >= h]
+        return size_by_h[min(matching)] if matching else None
+
     def _selected_height(self):
         for qid, _sub, _size, h in self.QUALITIES:
             if qid == self._quality_id:
@@ -5069,7 +5135,6 @@ class YouTubeDialog(DownloaderDialogBase):
 
     def _refresh_summary(self):
         t = self.theme
-        size_by_h = getattr(self, '_size_by_height', {}) or {}
         audio_bytes = getattr(self, '_audio_bytes', 0) or 0
         duration = getattr(self, '_duration', 0) or 0
 
@@ -5080,13 +5145,8 @@ class YouTubeDialog(DownloaderDialogBase):
         else:
             folder = "~/Downloads/Videos/"
             # Find target height for the selected quality card
-            target = self._selected_height()
-            matching = [hh for hh in size_by_h if hh >= target]
-            chosen = min(matching) if matching else None
-            if chosen is not None:
-                size = self._humanize_size(size_by_h[chosen])
-            else:
-                size = "—"
+            est = self._card_bytes(self._selected_height())
+            size = self._humanize_size(est) if est else "\u2014"
         self.summary_lbl.setText(
             f"<span>Will download </span>"
             f"<b style='color:{t['text']}; font-family: {PLEX_MONO};'>{size}</b>"
@@ -5154,19 +5214,25 @@ class YouTubeDialog(DownloaderDialogBase):
         self._audio_bytes    = info.get('audio_bytes') or 0
         self._audio_kbps     = info.get('audio_kbps') or 0
         self._duration       = info.get('duration') or 0
-        for qid, _sub, fallback, h in self.QUALITIES:
+        self._picks = info.get('picks') or {}
+        tiers = {2160: "4K", 1440: "QHD", 1080: "FHD", 720: "HD", 480: "SD", 360: "mobile"}
+        for qid, sub, fallback, h in self.QUALITIES:
+            card = self._quality_cards[qid]
             avail = (not heights) or any(hh >= h for hh in heights)
-            self._quality_cards[qid].setEnabled(avail)
-            self._quality_cards[qid].setVisible(True)
-            # Pick the closest available height >= card's target
-            matching = [hh for hh in self._size_by_height if hh >= h]
-            chosen = min(matching) if matching else None
-            if chosen is not None:
-                self._quality_cards[qid]._size_lbl.setText(
-                    self._humanize_size(self._size_by_height[chosen])
-                )
+            card.setEnabled(avail)
+            card.setVisible(True)
+            pick = self._picks.get(h) if avail else None
+            if pick:
+                # Label the card with what will really be downloaded.
+                fps = pick.get('fps') or 0
+                card._title_lbl.setText(f"{h}p{'60' if fps >= 50 else ''}")
+                card._sub_lbl.setText(" \u00b7 ".join(
+                    b for b in (tiers.get(h, ""), pick.get('codec')) if b))
             else:
-                self._quality_cards[qid]._size_lbl.setText("—")
+                card._title_lbl.setText(f"{h}p")
+                card._sub_lbl.setText(tiers.get(h, sub))
+            size = self._card_bytes(h) if avail else None
+            card._size_lbl.setText(self._humanize_size(size) if size else "\u2014")
 
         # Audio card sizes — mp3 sizes derive from duration × bitrate, m4a
         # uses the actual best-audio size yt-dlp reports.
@@ -5315,13 +5381,7 @@ class YouTubeDialog(DownloaderDialogBase):
                 if qid == quality:
                     height = h
                     break
-            if quality == "Best" or height is None:
-                fmt = "bestvideo+bestaudio/best"
-            else:
-                fmt = (
-                    f"bestvideo[height<={height}]+bestaudio/"
-                    f"bestvideo[height<={height}]/best"
-                )
+            fmt = yt_video_format_spec(None if quality == "Best" else height)
             postprocessors = []
             if embed_thumb:
                 postprocessors.append({'key': 'EmbedThumbnail'})
