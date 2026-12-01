@@ -210,7 +210,28 @@
     var post = redditPostFor(el);
     return post ? post.getAttribute('post-title') : null;
   }
+  // The player element (<shreddit-player>) carries the video's signed HLS
+  // playlist in its src. Prefer the player hosting this <video>; otherwise
+  // the post's own player.
+  var REDDIT_PLAYER_SEL = 'shreddit-player[src], shreddit-player-2[src]';
+  function redditHlsFor(videoEl, post) {
+    var cands = [];
+    var host = videoEl && videoEl.getRootNode && videoEl.getRootNode().host;
+    if (host) cands.push(host);
+    if (post) {
+      post.querySelectorAll(REDDIT_PLAYER_SEL).forEach(function(p) { cands.push(p); });
+      if (post.shadowRoot) post.shadowRoot.querySelectorAll(REDDIT_PLAYER_SEL).forEach(function(p) { cands.push(p); });
+    }
+    for (var i = 0; i < cands.length; i++) {
+      var src = cands[i].getAttribute && cands[i].getAttribute('src');
+      if (src && /\.m3u8(?:$|\?)/i.test(src)) {
+        try { return new URL(src, window.location.origin).toString(); } catch (e) {}
+      }
+    }
+    return null;
+  }
   function redditTargetFor(el) {
+    var videoEl = el && el.tagName && el.tagName.toLowerCase() === 'video' ? el : null;
     el = redditPostFor(el);
     if (!el) return null;
     var content = el.getAttribute('content-href') || '';
@@ -221,6 +242,11 @@
         return cu.toString();
       }
     } catch (e) {}
+    // Reddit-hosted video (v.redd.it): yt-dlp now needs a Reddit login for
+    // post pages (403 / "Account authentication is required"), so send the
+    // player's own playlist, which downloads without one.
+    var hls = redditHlsFor(videoEl, el);
+    if (hls) return hls;
     var permalink = el.getAttribute('permalink');
     if (permalink) {
       try { return new URL(permalink, window.location.origin).toString(); } catch (e) {}
@@ -532,6 +558,10 @@
     }
 
     if (tiktokPost(video) || twitterPost(video)) return cb('PAGE');
+    if (isRedditPage()) {
+      var rt = redditTargetFor(video);
+      if (rt) return cb(/\.m3u8(?:$|\?)/i.test(rt) ? 'HLS' : 'PAGE');
+    }
     if (isSocialDomain(pageUrl)) {
       if (video._ldmCdnEntry) return cb(kindFromUrl(video._ldmCdnEntry.cdnUrl));
       if (rescan || !('_ldmPostUrl' in video)) video._ldmPostUrl = extractPostUrl(video);
@@ -1093,10 +1123,16 @@
     });
   }, { threshold: 0.8 });
 
+  // Sites whose players keep the <video> inside shadow DOM, where a plain
+  // querySelectorAll can't see it. The deep walk costs ~1 ms per pass on a
+  // Reddit post (vs ~0.01 ms light-only), so it's limited to these sites.
+  function usesShadowPlayers() { return isRedditPage(); }
+
   function attachToVideos() {
     if (isSuppressedPage(window.location.href)) return;
     _cleanOrphanedOverlays();
-    document.querySelectorAll('video').forEach(function(v) {
+    var vids = usesShadowPlayers() ? allVideosDeep() : document.querySelectorAll('video');
+    vids.forEach(function(v) {
       createOverlay(v);
       attachPlayTracker(v);
       if (!v._ldmVisibilityTracked) {
@@ -1123,6 +1159,15 @@
     document.body || document.documentElement,
     { childList: true, subtree: true }
   );
+
+  // The page's MutationObserver doesn't see inside shadow roots, so a player
+  // that builds its <video> after the post is on the page (Reddit) never
+  // triggers a rescan. Re-check every 1.5 s while the tab is visible.
+  if (usesShadowPlayers()) {
+    setInterval(function() {
+      if (document.visibilityState === 'visible') attachToVideos();
+    }, 1500);
+  }
 
   // SPA URL change detector. Facebook Reels swaps videos via pushState; on each
   // reel the URL updates to /reel/ID. Without this poll the FIRST reel can miss
@@ -1204,7 +1249,10 @@
   function clippedRect(v, r) {
     var left = r.left, top = r.top, right = r.right, bottom = r.bottom;
     var pos = getComputedStyle(v).position;        // position of the box being clipped
-    for (var el = v.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+    // Step out of shadow roots to the host, so clipping by the page around a
+    // shadow-DOM player (Reddit) still counts.
+    function up(n) { return n.parentElement || (n.parentNode && n.parentNode.host) || null; }
+    for (var el = up(v); el && el !== document.documentElement; el = up(el)) {
       var cs = getComputedStyle(el);
       var makesCB = cs.position !== 'static' || cs.transform !== 'none' ||
                     cs.filter !== 'none' || /paint|layout|strict|content/.test(cs.contain || '');
