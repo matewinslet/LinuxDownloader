@@ -58,3 +58,10 @@ docs/superpowers/
 # Native package build outputs
 dist/
 build/
+
+# Local design scratch (mockups, icon/screenshot backups)
+assets/app_icon_options/[1-6]_*.svg
+assets/file_icons/
+assets/glyph_options/
+assets/icon_backup_*/
+assets/screenshot_backup_*/
