@@ -80,6 +80,16 @@ if IS_WIN:
             sys.stdout = _log
         if sys.stderr is None:
             sys.stderr = _log
+    # Native crashes (and, with LDM_HANG_DUMP=<seconds>, a stuck start-up)
+    # leave every thread's Python stack in ldm.log.
+    try:
+        import faulthandler
+        faulthandler.enable(file=sys.stderr)
+        if os.environ.get("LDM_HANG_DUMP"):
+            faulthandler.dump_traceback_later(int(os.environ["LDM_HANG_DUMP"]),
+                                              repeat=True, file=sys.stderr)
+    except Exception:
+        pass
     # Every ffmpeg/curl/deno child would otherwise flash a console window over
     # the desktop. This covers yt-dlp's own ffmpeg calls too.
     _NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
