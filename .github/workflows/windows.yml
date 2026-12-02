@@ -1,0 +1,86 @@
+name: Windows build (x64)
+
+# Builds Ferospark LDM for Windows (portable .zip + per-user Setup.exe) and
+# smoke-tests the packaged exe on a real Windows runner.
+# Manual via "Run workflow"; on a v* tag it also attaches both to the release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string shown in the installer'
+        required: true
+        default: '3.1.0'
+  push:
+    tags: ['v*']
+    branches: ['windows-port']
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build .zip + Setup.exe
+        shell: pwsh
+        env:
+          VER: ${{ github.event.inputs.version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '3.1.0' }}
+        run: packaging\windows\build-windows.ps1
+      - name: Self-test the packaged exe (tools, HTTP download, yt-dlp + ffmpeg)
+        shell: pwsh
+        run: |
+          $exe = "dist\Ferospark LDM\Ferospark LDM.exe"
+          $p = Start-Process $exe -ArgumentList '--selftest', "$PWD\selftest" -PassThru -Wait
+          Get-Content selftest\selftest.txt
+          if ($p.ExitCode -ne 0) { Get-Content "$env:LOCALAPPDATA\ldm\ldm.log" -ErrorAction SilentlyContinue; exit 1 }
+      - name: Smoke test (launch, bridge /ping, /show hand-off, autostart toggle)
+        shell: pwsh
+        run: |
+          $exe = "dist\Ferospark LDM\Ferospark LDM.exe"
+          $p = Start-Process $exe -PassThru
+          $ok = $false
+          foreach ($i in 1..45) {
+            Start-Sleep 2
+            if ($p.HasExited) { Get-Content "$env:LOCALAPPDATA\ldm\ldm.log"; throw "LDM exited early ($($p.ExitCode))" }
+            try { if ((Invoke-WebRequest http://127.0.0.1:9999/ping -UseBasicParsing -TimeoutSec 2).Content -eq "LDM-OK") { $ok = $true; break } } catch {}
+          }
+          if (-not $ok) { Get-Content "$env:LOCALAPPDATA\ldm\ldm.log"; throw "bridge never answered" }
+          # Second launch must hand off to the running one and exit by itself.
+          $q = Start-Process $exe -PassThru -Wait
+          "second instance exit code: $($q.ExitCode)"
+          if ($p.HasExited) { throw "first instance died on hand-off" }
+          Stop-Process $p
+          Get-ChildItem "$env:APPDATA\ldm"
+          Get-Content "$env:LOCALAPPDATA\ldm\ldm.log" -ErrorAction SilentlyContinue
+      - name: Installer installs + uninstalls silently
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*-Setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/TASKS=autostart' -Wait
+          $dir = "$env:LOCALAPPDATA\Programs\Ferospark LDM"
+          if (-not (Test-Path "$dir\Ferospark LDM.exe")) { throw "not installed" }
+          (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).'Ferospark LDM'
+          Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 3
+          if (Test-Path "$dir\Ferospark LDM.exe") { throw "uninstall left files" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ferospark_LDM-Windows-x64
+          path: |
+            dist/*.zip
+            dist/*-Setup.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*-Setup.exe

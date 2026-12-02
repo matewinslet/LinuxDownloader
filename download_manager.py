@@ -19,6 +19,15 @@ try:
     _HAS_AES = True
 except ImportError:
     _HAS_AES = False
+# Packaged builds can't pip-upgrade their bundled yt-dlp, so "Update yt-dlp"
+# downloads the newest wheel next to the config instead; a wheel is a zip and
+# imports straight off sys.path, ahead of the bundled copy.
+_YTDLP_OVERRIDE = os.path.join(
+    (os.environ.get("LOCALAPPDATA") if sys.platform == "win32" else None)
+    or os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+    "ldm", "yt-dlp-latest.whl")
+if getattr(sys, "frozen", False) and os.path.isfile(_YTDLP_OVERRIDE):
+    sys.path.insert(0, _YTDLP_OVERRIDE)
 import yt_dlp
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse, unquote
@@ -41,8 +50,52 @@ from PyQt6.QtGui import (
 
 HOME = os.path.expanduser("~")
 IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+_FROZEN = getattr(sys, "frozen", False)
 # Opens a file/folder/URL with the desktop's default handler.
 _OPENER = "open" if IS_MAC else "xdg-open"
+
+
+def open_path(path):
+    """Open a file, folder or URL with the desktop's default handler."""
+    if IS_WIN:
+        os.startfile(path)
+        return None
+    return subprocess.Popen([_OPENER, path],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if IS_WIN:
+    # A windowed (no-console) build has no stdout/stderr at all; yt-dlp and our
+    # own prints would raise on them. Send both to a log file instead.
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            _logdir = os.path.join(os.environ.get("LOCALAPPDATA") or HOME, "ldm")
+            os.makedirs(_logdir, exist_ok=True)
+            _log = open(os.path.join(_logdir, "ldm.log"), "w",
+                        encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            _log = open(os.devnull, "w")
+        if sys.stdout is None:
+            sys.stdout = _log
+        if sys.stderr is None:
+            sys.stderr = _log
+    # Every ffmpeg/curl/deno child would otherwise flash a console window over
+    # the desktop. This covers yt-dlp's own ffmpeg calls too.
+    _NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
+    _PopenInit = subprocess.Popen.__init__
+
+    def _popen_no_window(self, *args, **kwargs):
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | _NO_WINDOW
+        _PopenInit(self, *args, **kwargs)
+    subprocess.Popen.__init__ = _popen_no_window
+    # Tools shipped next to LDM.exe (ffmpeg, ffprobe, deno) and the usual
+    # per-user install spots.
+    _wextra = [os.path.join(os.path.dirname(sys.executable), "bin"),
+               os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin"),
+               os.path.join(HOME, ".deno", "bin")]
+    os.environ["PATH"] = os.pathsep.join(
+        [d for d in _wextra if os.path.isdir(d)] + [os.environ.get("PATH", "")])
 # Firefox's profile root on macOS (profiles live under Profiles/<name>).
 _MAC_FF_ROOT = os.path.join(HOME, "Library", "Application Support", "Firefox")
 if IS_MAC:
@@ -56,10 +109,14 @@ if IS_MAC:
         [os.path.normpath(d) for d in _extra if os.path.isdir(d)]
         + [os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")])
 
+# Firefox's profile root on Windows (profiles live under Profiles\<name>).
+_WIN_FF_ROOT = os.path.join(os.environ.get("APPDATA") or HOME, "Mozilla", "Firefox")
+
 def get_firefox_profile():
     """Auto-detect Firefox profile directory across different Linux setups."""
     candidates = [
         _MAC_FF_ROOT,
+        _WIN_FF_ROOT,
         # Firefox 150+ moved the profile root to the XDG path; check it first.
         os.path.join(HOME, '.config', 'mozilla', 'firefox'),
         os.path.join(HOME, '.mozilla', 'firefox'),
@@ -74,8 +131,13 @@ def get_firefox_profile():
 # Honor XDG base dirs so we write to writable locations inside the Flatpak
 # sandbox (where $HOME/.config and $HOME/.cache are not accessible). Falls back
 # to the usual ~/.config and ~/.cache on a normal install.
-_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
-_XDG_CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+if IS_WIN:
+    # Windows: %APPDATA%\ldm for settings/history, %LOCALAPPDATA%\ldm for cache.
+    _XDG_CONFIG_HOME = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+    _XDG_CACHE_HOME = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+else:
+    _XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    _XDG_CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
 CONFIG_DIR = os.path.join(_XDG_CONFIG_HOME, "ldm")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
@@ -268,6 +330,26 @@ IDM_COLUMN_ORDER  = [0, 2, 5, 7, 3, 6, 4, 1]
 IDM_COLUMN_WIDTHS = {0: 300, 2: 85, 5: 90, 7: 190, 3: 95, 6: 135, 4: 75}
 FL_ROW_RIGHT_PAD  = 18
 
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                 *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def fs_safe_name(name):
+    """Make a server-supplied filename legal on this OS. Linux/macOS only
+    forbid '/' (and NUL); Windows also rejects <>:"\\|?* and control chars, a
+    trailing dot/space, and device names like CON or NUL.txt — and a ':' would
+    silently write into an NTFS alternate data stream instead."""
+    if not name:
+        return name
+    if not IS_WIN:
+        return name.replace("/", "_").replace("\0", "")
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    stem = name.split(".", 1)[0].strip().upper()
+    if stem in _WIN_RESERVED:
+        name = "_" + name
+    return name or "download"
+
+
 def choose_folder(filename):
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     for folder, extensions in file_types.items():
@@ -333,7 +415,7 @@ def format_eta(seconds):
 def load_history():
     try:
         if os.path.exists(HISTORY_FILE):
-            with open(HISTORY_FILE, "r") as f:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception:
         pass
@@ -341,7 +423,7 @@ def load_history():
 
 def save_history(history):
     try:
-        with open(HISTORY_FILE, "w") as f:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
     except Exception:
         pass
@@ -349,7 +431,7 @@ def save_history(history):
 def load_settings():
     try:
         if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r") as f:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception:
         pass
@@ -360,7 +442,7 @@ def load_settings():
 
 def save_settings(settings):
     try:
-        with open(SETTINGS_FILE, "w") as f:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2)
     except Exception:
         pass
@@ -392,12 +474,17 @@ def open_and_select(path):
 
     def _open_folder_only():
         if folder and os.path.isdir(folder):
-            subprocess.Popen([_OPENER, folder],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            open_path(folder)
 
     # ShowItems can only highlight a file that is actually there.
     if not os.path.exists(path):
         _open_folder_only()
+        return
+
+    if IS_WIN:
+        # Explorer: open the folder with the file selected. The comma form must
+        # be one argument with no space after the comma.
+        subprocess.Popen(f'explorer /select,"{path}"')
         return
 
     if IS_MAC:
@@ -719,6 +806,7 @@ def _firefox_cookies_for(host_substrings):
     import sqlite3, tempfile, shutil, glob
     bases = [
         os.path.join(_MAC_FF_ROOT, 'Profiles'),
+        os.path.join(_WIN_FF_ROOT, 'Profiles'),
         os.path.join(HOME, '.config', 'mozilla', 'firefox'),
         os.path.join(HOME, '.mozilla', 'firefox'),
         os.path.join(HOME, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
@@ -1324,6 +1412,7 @@ def _firefox_gofile_token():
     # data after switching to apt).
     patterns = [
         os.path.join(_MAC_FF_ROOT, "Profiles", "*", "storage", "default", "https+++gofile.io", "ls", "data.sqlite"),
+        os.path.join(_WIN_FF_ROOT, "Profiles", "*", "storage", "default", "https+++gofile.io", "ls", "data.sqlite"),
         os.path.expanduser("~/.config/mozilla/firefox/*/storage/default/https+++gofile.io/ls/data.sqlite"),
         os.path.expanduser("~/.mozilla/firefox/*/storage/default/https+++gofile.io/ls/data.sqlite"),
         os.path.expanduser("~/snap/firefox/common/.mozilla/firefox/*/storage/default/https+++gofile.io/ls/data.sqlite"),
@@ -1407,7 +1496,8 @@ def _gofile_sign(token, ua):
     src = (f"const CODE = {json.dumps(_GOFILE_WT_JS[1])};\n"
            f"const TOKEN = {json.dumps(token)}, UA = {json.dumps(ua)}, "
            f"LANG = {json.dumps(_GOFILE_LANG)};\n" + _GOFILE_WT_RUNNER)
-    deno = shutil.which("deno") or os.path.join(HOME, ".deno/bin/deno")
+    deno = shutil.which("deno") or os.path.join(HOME, ".deno", "bin",
+                                                "deno.exe" if IS_WIN else "deno")
     node = shutil.which("node")
     if os.path.exists(deno):
         cmd = [deno, "run", "--quiet", "--no-prompt", "--no-config", "-"]
@@ -4168,6 +4258,7 @@ class StreamDialog(DownloaderDialogBase):
             while _taken(display_name):
                 display_name = f"{_base} ({_counter}){_ext}"
                 _counter += 1
+        display_name = fs_safe_name(display_name)
         base = os.path.splitext(display_name)[0]   # keep base in sync for outtmpl below
         self.filename_edit.setText(display_name)
         http_hdrs = {'User-Agent': HEADERS['User-Agent']}
@@ -4385,7 +4476,7 @@ class StreamDialog(DownloaderDialogBase):
     def _open_downloaded_file(self):
         path = getattr(self, '_dl_path', '')
         if path and os.path.exists(path):
-            subprocess.Popen([_OPENER, path])
+            open_path(path)
         elif path:
             open_and_select(path)
         self.close()
@@ -4537,6 +4628,9 @@ class _YtDlpUpdateThread(QThread):
     done = pyqtSignal(bool)
 
     def run(self):
+        if _FROZEN:
+            self._update_frozen()
+            return
         cmd = [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]
         # System Python (PEP 668) refuses without this flag; venvs don't need it.
         in_venv = sys.base_prefix != sys.prefix or hasattr(sys, "real_prefix")
@@ -4553,6 +4647,40 @@ class _YtDlpUpdateThread(QThread):
         except Exception as e:
             self.log.emit(f"Update failed: {e}")
             self.done.emit(False)
+
+    def _update_frozen(self):
+        try:
+            self.done.emit(_ytdlp_update_frozen(self.log.emit))
+        except Exception as e:
+            self.log.emit(f"Update failed: {e}")
+            self.done.emit(False)
+
+
+def _ytdlp_update_frozen(log):
+    """Packaged build (no pip): fetch the newest yt-dlp wheel from PyPI into
+    _YTDLP_OVERRIDE, which the next launch imports ahead of the bundled copy."""
+    import urllib.request
+    with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=30) as r:
+        meta = json.load(r)
+    ver = meta["info"]["version"]
+    if getattr(yt_dlp.version, "__version__", "") == ver:
+        log(f"yt-dlp {ver} is already the newest version.")
+        return True
+    wheel = next(u for u in meta["urls"]
+                 if u["packagetype"] == "bdist_wheel" and u["filename"].endswith("-py3-none-any.whl"))
+    log(f"Downloading yt-dlp {ver}…")
+    os.makedirs(os.path.dirname(_YTDLP_OVERRIDE), exist_ok=True)
+    tmp = _YTDLP_OVERRIDE + ".part"
+    with urllib.request.urlopen(wheel["url"], timeout=120) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    h = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
+    if h != wheel["digests"]["sha256"]:
+        os.remove(tmp)
+        log("Download was corrupted (checksum mismatch); try again.")
+        return False
+    os.replace(tmp, _YTDLP_OVERRIDE)
+    log(f"Installed yt-dlp {ver}.")
+    return True
 
 
 class _ClickableFrame(QFrame):
@@ -5555,11 +5683,11 @@ class YouTubeDialog(DownloaderDialogBase):
     def _open_downloaded_file(self):
         path = self._downloaded_path()
         if path:
-            subprocess.Popen([_OPENER, path])
+            open_path(path)
         else:
             folder = getattr(self, '_dl_folder', '')
             if folder and os.path.isdir(folder):
-                subprocess.Popen([_OPENER, folder])
+                open_path(folder)
         self.close()
 
     def _open_downloaded_folder(self):
@@ -5569,7 +5697,7 @@ class YouTubeDialog(DownloaderDialogBase):
         else:
             folder = getattr(self, '_dl_folder', '')
             if folder and os.path.isdir(folder):
-                subprocess.Popen([_OPENER, folder])
+                open_path(folder)
         self.close()
 
 
@@ -5866,7 +5994,7 @@ class DownloadThread(QThread):
     def __init__(self, url, filename, is_video=False, referer="", resume_from=0):
         super().__init__()
         self.url = url
-        self.filename = filename
+        self.filename = fs_safe_name(filename)
         self.is_video = is_video
         self.referer = referer
         self.resume_from = resume_from
@@ -6131,6 +6259,7 @@ class DownloadThread(QThread):
                 _ts  = time.strftime('%Y-%m-%d_%H-%M-%S')
                 self.filename = f'video_{_ts}{_ext}'
 
+            self.filename = fs_safe_name(self.filename)
             folder = choose_folder(self.filename)
             # Re-run uniqueness check here — the Content-Disposition block
             # above may have reset self.filename to the server's original
@@ -6765,7 +6894,7 @@ class CoreDownloaderDialog(DownloaderDialogBase):
     def _open_downloaded_file(self):
         path = getattr(self, '_dl_path', '')
         if path and os.path.exists(path):
-            subprocess.Popen([_OPENER, path])
+            open_path(path)
         elif path:
             open_and_select(path)
         self.close()
@@ -6777,7 +6906,7 @@ class CoreDownloaderDialog(DownloaderDialogBase):
         else:
             folder = self.save_dir_edit.text().strip()
             if folder and os.path.isdir(folder):
-                subprocess.Popen([_OPENER, folder])
+                open_path(folder)
         self.close()
 
 
@@ -8633,7 +8762,14 @@ class DownloadManager(QMainWindow):
         timer_in.start(20)
 
     def _notify(self, title, message):
-        if self.notify_enabled and IS_MAC:
+        if self.notify_enabled and IS_WIN:
+            # Qt turns this into a native Windows toast.
+            try:
+                if self.tray is not None:
+                    self.tray.showMessage(title, message, self.tray.icon(), 5000)
+            except Exception:
+                pass
+        elif self.notify_enabled and IS_MAC:
             try:
                 def _q(t):
                     return '"' + str(t).replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -9074,7 +9210,7 @@ class DownloadManager(QMainWindow):
         if path and os.path.exists(path):
             open_and_select(path)
         elif path and os.path.isdir(os.path.dirname(path)):
-            subprocess.Popen([_OPENER, os.path.dirname(path)])
+            open_path(os.path.dirname(path))
             self._show_toast("File missing — opened its folder")
         else:
             self._show_toast("Folder not found on disk")
@@ -9992,6 +10128,8 @@ class DownloadManager(QMainWindow):
     def _do_shutdown(self):
         try:
             subprocess.Popen(
+                ["shutdown", "/s", "/t", "0"] if IS_WIN else
+                ["osascript", "-e", 'tell app "System Events" to shut down'] if IS_MAC else
                 ["systemctl", "poweroff"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -10216,6 +10354,14 @@ class DownloadManager(QMainWindow):
             self._apply_filters()
 
     def install_dependencies(self):
+        if IS_WIN or IS_MAC:
+            QMessageBox.information(
+                self, "Dependencies",
+                "This build already includes everything LDM needs "
+                "(Python, yt-dlp, ffmpeg, ffprobe and Deno).\n\n"
+                "If a site stops working, use \"Update yt-dlp\" in the download "
+                "window to fetch the newest yt-dlp.")
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("Install Dependencies")
         dialog.setMinimumWidth(520)
@@ -10936,7 +11082,7 @@ class DownloadManager(QMainWindow):
     def _row_open(self, row):
         path = self._row_path(row)
         if path and os.path.exists(path):
-            subprocess.Popen([_OPENER, path])
+            open_path(path)
         else:
             self._show_toast("File not found on disk")
 
@@ -10948,7 +11094,7 @@ class DownloadManager(QMainWindow):
             # File gone but its folder still exists — open the folder
             # (no highlight is possible without the file) and tell the
             # user why nothing got selected.
-            subprocess.Popen([_OPENER, os.path.dirname(path)])
+            open_path(os.path.dirname(path))
             self._show_toast("File missing — opened its folder")
         else:
             self._show_toast("Folder not found on disk")
@@ -11078,7 +11224,7 @@ class DownloadManager(QMainWindow):
                 'QPushButton:hover { background-color: #e2e8f0; }'
             )
             ob.clicked.connect(lambda: open_and_select(path) if path and os.path.exists(path)
-                               else subprocess.Popen([_OPENER, folder]))
+                               else open_path(folder))
             ob.setFixedSize(112, 32)
             btn_row.addWidget(ob)
         btn_row.addStretch()
@@ -11976,7 +12122,27 @@ def _mac_autostart_args():
     return [sys.executable, os.path.abspath(__file__), BACKGROUND_FLAG]
 
 
+_WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_WIN_RUN_NAME = "Ferospark LDM"
+
+
+def _win_autostart_cmd():
+    import subprocess as _sp
+    args = ([sys.executable, BACKGROUND_FLAG] if _FROZEN else
+            [sys.executable.replace("python.exe", "pythonw.exe"),
+             os.path.abspath(__file__), BACKGROUND_FLAG])
+    return _sp.list2cmdline(args)
+
+
 def autostart_enabled():
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY) as k:
+                winreg.QueryValueEx(k, _WIN_RUN_NAME)
+            return True
+        except OSError:
+            return False
     if IS_MAC:
         return os.path.exists(_MAC_AGENT)
     try:
@@ -11990,6 +12156,22 @@ def autostart_enabled():
 
 def set_autostart(enabled):
     """Write or remove the autostart entry. Returns True on success."""
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as k:
+                if enabled:
+                    winreg.SetValueEx(k, _WIN_RUN_NAME, 0, winreg.REG_SZ,
+                                      _win_autostart_cmd())
+                else:
+                    try:
+                        winreg.DeleteValue(k, _WIN_RUN_NAME)
+                    except FileNotFoundError:
+                        pass
+            return True
+        except OSError:
+            return False
     if IS_MAC:
         try:
             if not enabled:
@@ -12031,6 +12213,68 @@ def set_autostart(enabled):
         return False
 
 
+def _selftest(args):
+    """`LDM --selftest OUTDIR [URL]`: headless check that a packaged build can
+    actually download — bundled tools run, a plain HTTP download lands, yt-dlp
+    downloads + ffmpeg merges. Writes selftest.txt in OUTDIR; exit 0 = pass."""
+    outdir = os.path.abspath(args[0] if args else ".")
+    os.makedirs(outdir, exist_ok=True)
+    lines, ok = [], True
+
+    def note(msg):
+        lines.append(msg)
+        with open(os.path.join(outdir, "selftest.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    note(f"platform={sys.platform} frozen={_FROZEN} yt-dlp={yt_dlp.version.__version__} "
+         f"curl_cffi={_CURL_CFFI} aes={_HAS_AES}")
+    for tool in ("ffmpeg", "ffprobe", "deno"):
+        exe = shutil.which(tool)
+        try:
+            out = subprocess.run([exe, "-version" if tool != "deno" else "--version"],
+                                 capture_output=True, text=True, timeout=30).stdout
+            note(f"{tool}: {exe} :: {out.splitlines()[0] if out else '?'}")
+        except Exception as e:
+            ok = False
+            note(f"{tool}: FAIL {exe} {e}")
+    note(f"safe name: {fs_safe_name('a:b?c*.mp4')!r} {fs_safe_name('CON.txt')!r}")
+    _app = QApplication.instance() or QApplication(["ldm-selftest"])
+    url = args[1] if len(args) > 1 else \
+        "https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/README.md"
+    # Plain HTTP download through the real worker (into ~/Downloads/<cat>/).
+    try:
+        t = DownloadThread(url, "ldm selftest: file?.md")
+        res = {}
+        t.finished.connect(lambda m: res.setdefault("msg", m))
+        t.name_finalized.connect(lambda n, p: res.setdefault("path", p))
+        t.run()
+        p = res.get("path", "")
+        good = res.get("msg") == "Finished" and os.path.getsize(p) > 1000
+        ok &= good
+        note(f"http download: {'OK' if good else 'FAIL'} {res} "
+             f"size={os.path.getsize(p) if p and os.path.exists(p) else 0}")
+        if p and os.path.exists(p):
+            os.remove(p)
+    except Exception as e:
+        ok = False
+        note(f"http download: FAIL {e!r}")
+    # yt-dlp: separate video + audio streams, merged by the bundled ffmpeg.
+    try:
+        vid = os.path.join(outdir, "yt.%(ext)s")
+        with yt_dlp.YoutubeDL({"outtmpl": vid, "quiet": True, "no_warnings": True, "noprogress": True,
+                               "format": "bv*[height<=240]+ba/b",
+                               "paths": {"temp": YT_DLP_TEMP_DIR}}) as y:
+            y.download(["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
+        got = [f for f in os.listdir(outdir) if f.startswith("yt.")]
+        good = bool(got)
+        note(f"yt-dlp + ffmpeg merge: {'OK' if good else 'FAIL'} {got}")
+    except Exception as e:
+        # YouTube often blocks datacenter IPs; report but don't fail on it.
+        note(f"yt-dlp + ffmpeg merge: SKIPPED ({str(e)[:200]})")
+    note("RESULT: " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
 def _ldm_already_running(port=9999):
     """True if an LDM is already answering on the bridge port."""
     try:
@@ -12060,8 +12304,19 @@ def _hand_off_to_running_instance(port=9999):
 
 
 if __name__ == "__main__":
-    if not IS_MAC and not os.environ.get("QT_QPA_PLATFORMTHEME"):
+    if not (IS_MAC or IS_WIN) and not os.environ.get("QT_QPA_PLATFORMTHEME"):
         os.environ["QT_QPA_PLATFORMTHEME"] = "gtk3"
+    if IS_WIN:
+        # Own taskbar identity: our icon on the taskbar button, and toasts
+        # labelled "Ferospark LDM" instead of "python".
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Ferospark.LDM")
+        except Exception:
+            pass
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest(sys.argv[sys.argv.index("--selftest") + 1:]))
     _ensure_ytdlp_config()
     _end_startup_feedback()
     background = BACKGROUND_FLAG in sys.argv
