@@ -51,10 +51,12 @@ jobs:
           foreach ($i in 1..45) {
             Start-Sleep 2
             if ($p.HasExited) { Get-Content "$env:LOCALAPPDATA\ldm\ldm.log"; throw "LDM exited early ($($p.ExitCode))" }
-            try { if ((Invoke-WebRequest http://127.0.0.1:9999/ping -UseBasicParsing -TimeoutSec 2).Content -eq "LDM-OK") { $ok = $true; break } } catch {}
+            if ((curl.exe -s --max-time 2 http://127.0.0.1:9999/ping) -eq "LDM-OK") { $ok = $true; break }
           }
-          if (-not $ok) { Get-NetTCPConnection -LocalPort 9999 -ErrorAction SilentlyContinue | Format-Table; Get-Content "$env:LOCALAPPDATA\ldm\ldm.log"; throw "bridge never answered" }
+          if (-not $ok) { Get-Content "$env:LOCALAPPDATA\ldm\ldm.log"; throw "bridge never answered" }
           Remove-Item Env:LDM_HANG_DUMP
+          '{"url":"https://example.com/","type":"file"}' | Set-Content -NoNewline post.json
+          "bridge POST: " + (curl.exe -s --max-time 5 -X POST --data-binary "@post.json" http://127.0.0.1:9999/)
           # Second launch must hand off to the running one and exit by itself.
           $q = Start-Process $exe -PassThru -Wait
           "second instance exit code: $($q.ExitCode)"
