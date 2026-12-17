@@ -637,9 +637,72 @@ def _unpack_packed_js(packed_args_str):
     return p
 
 
-# Lulu keeps moving its player domain (luluvdo → luluvid → luluvido…), so match
-# any lulu*.<tld> host except lulucdn (thumbnails), with optional subdomain.
-LULU_HOST_RE = r'(?:[\w-]+\.)?lulu(?!cdn)[a-z]*\.[a-z]+'
+# Lulu keeps moving its player domain (luluvdo → luluvid → luluvido → lplaygo…),
+# so match any lulu*.<tld> host except lulucdn (thumbnails), plus the known
+# non-lulu mirrors, with optional subdomain. Mirrors nobody has listed yet are
+# caught at runtime: a yt-dlp "Unsupported URL" on a page that turns out to be
+# the Lulu player teaches LDM the host (saved in LULU_HOSTS_FILE).
+LULU_HOST_RE = r'(?:[\w-]+\.)?(?:lulu(?!cdn)[a-z]*|lplay[a-z]*)\.[a-z]+'
+LULU_HOSTS_FILE = os.path.join(CONFIG_DIR, "lulu_hosts.json")
+
+
+def _load_lulu_hosts():
+    try:
+        with open(LULU_HOSTS_FILE) as f:
+            return {h.lower() for h in json.load(f) if isinstance(h, str)}
+    except Exception:
+        return set()
+
+
+_LULU_LEARNED = _load_lulu_hosts()
+
+
+def lulu_page_match(url):
+    """Match a Lulu player page URL -> re.Match with groups (base, video_id),
+    or None. Covers the lulu*/lplay* pattern and hosts learned at runtime."""
+    if not url:
+        return None
+    m = re.match(r'(https?://' + LULU_HOST_RE + r')/(?:e/)?([A-Za-z0-9]+)', url)
+    if m:
+        return m
+    try:
+        host = (urlparse(url).hostname or '').lower()
+    except Exception:
+        return None
+    if host and host in _LULU_LEARNED:
+        return re.match(r'(https?://[^/?#]+)/(?:e/)?([A-Za-z0-9]+)', url)
+    return None
+
+
+def probe_lulu_page(url, timeout=15):
+    """One GET of an unrecognised page: is it the Lulu player (packed JS that
+    points at the tnmr.org HLS CDN)? Used only after yt-dlp has already failed."""
+    m = re.match(r'(https?://[^/?#]+)/(?:e/)?([A-Za-z0-9]+)/?$', url or '')
+    if not m:
+        return False
+    base, vid = m.groups()
+    try:
+        kw = {'impersonate': 'firefox'} if _CURL_CFFI else {}
+        r = requests.get(f"{base}/e/{vid}", timeout=timeout,
+                         headers={'Referer': base + '/'}, **kw)
+        html = r.text if r.status_code == 200 else ''
+    except Exception:
+        return False
+    return ('p,a,c,k,e,d' in html and 'tnmr' in html
+            and ('lulustream' in html or 'lulucdn' in html or vid in html))
+
+
+def learn_lulu_host(url):
+    host = (urlparse(url).hostname or '').lower()
+    if not host or host in _LULU_LEARNED:
+        return
+    _LULU_LEARNED.add(host)
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(LULU_HOSTS_FILE, 'w') as f:
+            json.dump(sorted(_LULU_LEARNED), f, indent=1)
+    except Exception:
+        pass
 
 
 def resolve_luluvdo_url(url):
@@ -647,10 +710,7 @@ def resolve_luluvdo_url(url):
     has no extractor for them. Fetch the embed page, decode the packer,
     and return (direct_m3u8_url, page_origin) so the caller can hand the
     HLS stream to yt-dlp's generic extractor with the right Referer."""
-    m = re.match(
-        r'(https?://' + LULU_HOST_RE + r')/(?:e/)?([A-Za-z0-9]+)',
-        url,
-    )
+    m = lulu_page_match(url)
     if not m:
         return None
     base, vid = m.groups()
@@ -692,7 +752,7 @@ def luluvdo_page_from_url(url):
     that token is short-lived and session-bound; rerouting to the page fixes it."""
     if not url:
         return None
-    m = re.match(r'(https?://' + LULU_HOST_RE + r')/(?:e/)?([A-Za-z0-9]+)', url)
+    m = lulu_page_match(url)
     if m:
         # Keep the domain the browser used: the CDN token must be minted and
         # fetched under the same origin (all lulu mirrors serve /e/<id>).
@@ -3387,6 +3447,10 @@ class ProgressSection(QWidget):
                 f"font-family: {PLEX_MONO}; font-size: 11.5px; color: {t['muted']}; "
                 f"background: transparent;"
             )
+        # Keep the speed/ETA row's height when it is hidden (complete/error),
+        # so the % row and bar don't jump down when the download finishes.
+        for lbl in (self.speed_lbl, self.eta_lbl):
+            sp = lbl.sizePolicy(); sp.setRetainSizeWhenHidden(True); lbl.setSizePolicy(sp)
         bottom.addWidget(self.speed_lbl)
         bottom.addStretch()
         bottom.addWidget(self.eta_lbl)
@@ -3661,6 +3725,7 @@ class StreamDialog(DownloaderDialogBase):
     download_progress = pyqtSignal(str, int, str, str, str)
     download_finished = pyqtSignal(str, str)
     download_name_updated = pyqtSignal(str, str, str)  # url, new_filename, new_path
+    _lulu_probed      = pyqtSignal(bool, str)           # is_lulu, original error msg
 
     def __init__(self, parent=None, url="", filename="", page_referer="", dark=True,
                  resume=False, save_dir=None):
@@ -3677,6 +3742,8 @@ class StreamDialog(DownloaderDialogBase):
         self.dl_thread     = None
         self._retried      = False
         self._force_retry  = False
+        self._lulu_probe_done = False
+        self._lulu_probed.connect(self._on_lulu_probed)
         self._finished_reported = False   # guards closeEvent from stomping Finished with Cancelled
         self._elapsed_start = None
         self._elapsed_timer = None
@@ -3691,6 +3758,13 @@ class StreamDialog(DownloaderDialogBase):
             self._resolved_name = self._filename
         self._build_body()
         self._wire_footer()
+        # The stats card makes this body taller than Core's; at the old fixed
+        # 480px the progress section was squeezed into the footer (speed/ETA
+        # row clipped while downloading, bar touching the buttons when done).
+        # Size to the real content, with the same breathing room Core has.
+        _need = self.minimumSizeHint().height()
+        self.setMinimumHeight(_need)
+        self.resize(self.width(), max(self.height(), _need + 28))
         if resume:
             # Resume: lock to the existing file's exact name + folder so yt-dlp's
             # outtmpl matches the fragments it already wrote to YT_DLP_TEMP_DIR
@@ -4288,7 +4362,7 @@ class StreamDialog(DownloaderDialogBase):
             LULU_HOST_RE + r'|\btnmr\.org',
             self._url + ' ' + (self._page_referer or ''),
             re.I,
-        ))
+        )) or bool(lulu_page_match(self._url))
         if _is_lulu:
             http_hdrs.update({
                 'User-Agent': ('Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:152.0) '
@@ -4409,6 +4483,18 @@ class StreamDialog(DownloaderDialogBase):
         self.stop_btn.setText("Cancelling\u2026")
         self.log_box.append("Cancelling download\u2026")
         self._set_status("CANCELLING", "retry")
+
+    def _on_lulu_probed(self, is_lulu, orig_msg):
+        if not is_lulu:
+            self._on_finished(orig_msg)        # normal error path (probe won't rerun)
+            return
+        learn_lulu_host(self._url)
+        print(f"[lulu] learned mirror host from {self._url}", flush=True)
+        self.log_box.append("Lulustream player found \u2014 retrying with the Lulu downloader\u2026")
+        self._set_status("RETRYING\u2026", "retry")
+        self.progress.mark_idle()
+        self.stop_btn.setEnabled(True)
+        self._start_download()
 
     def _friendly_error(self, msg):
         """Translate raw yt-dlp error strings into clean user-facing messages."""
@@ -4539,6 +4625,26 @@ class StreamDialog(DownloaderDialogBase):
                 self.log_box.append(f"PNG-strip post-process failed: {_e}")
             self._finished_reported = True
             self.download_finished.emit(self._url, msg)
+            return
+        # yt-dlp has no extractor for a Lulu mirror it has never seen (e.g.
+        # lplaygo.com): check the page once, and if it is the Lulu player,
+        # remember the host and rerun through LuluHLSDownloadThread.
+        if ("unsupported url" in msg.lower() and not self._lulu_probe_done
+                and not luluvdo_page_from_url(self._url)):
+            self._lulu_probe_done = True
+            self._set_status("CHECKING PLAYER\u2026", "retry")
+            self.log_box.append("yt-dlp does not know this site \u2014 checking for a Lulustream player\u2026")
+            _u = self._url
+            def _probe(sig=self._lulu_probed):
+                try:
+                    ok = probe_lulu_page(_u)
+                except Exception:
+                    ok = False
+                try:
+                    sig.emit(ok, msg)
+                except RuntimeError:
+                    pass   # dialog closed meanwhile
+            threading.Thread(target=_probe, daemon=True).start()
             return
         # Auto-retry with page URL on 403 — needed when direct m3u8 requires
         # page-level cookie context (intercepted stream URL has expired).
@@ -5823,10 +5929,7 @@ class LuluHLSDownloadThread(QThread):
 
     def run(self):
         try:
-            m = re.match(
-                r'(https?://' + LULU_HOST_RE + r')/(?:e/)?([A-Za-z0-9]+)',
-                self.page_url,
-            )
+            m = lulu_page_match(self.page_url)
             if not m:
                 raise Exception("Not a Luluvid / Luluvdo / Lulustream URL")
             base, vid = m.groups()
