@@ -3401,6 +3401,33 @@ class DownloaderDialogBase(QDialog):
         self.footer_layout.setSpacing(10)
         outer_layout.addWidget(self.footer)
 
+    # ── Background mode ──────────────────────────────────────────────────────
+    # A hidden dialog keeps downloading (only close() cancels); its progress
+    # still reaches the main list through the download_* signals.
+    _backgrounded = False
+    _bg_btn = None
+
+    def send_to_background(self):
+        if not self.isVisible():
+            return
+        self._backgrounded = True
+        self.hide()
+
+    def bring_back(self):
+        """Show a backgrounded dialog again (from the list, or on an error)."""
+        self._backgrounded = False
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _bg_needs_attention(self):
+        """The download stopped on something only the user can resolve (paste
+        a link, force an odd extension, update yt-dlp): never leave it hidden."""
+        if self._bg_btn is not None:
+            self._bg_btn.setVisible(False)
+        if self._backgrounded:
+            self.bring_back()
+
 
 def _make_hero_band(parent, dark, icon_path, title, subtitle="", chip_label="",
                     accent_color="#3b82f6", accent_soft="rgba(0,0,0,0)"):
@@ -4021,10 +4048,8 @@ class StreamDialog(DownloaderDialogBase):
         self.format_combo = QComboBox()
         self.format_combo.addItem("Video (MP4)", "video")
         self.format_combo.addItem("Audio (MP3)", "mp3")
-        self.format_combo.setStyleSheet(_dialog_input_qss(t))
-        self.format_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.format_combo.setToolTip("Audio (MP3) saves only the sound, as a 320 kbps MP3")
-        fmt_col.addWidget(self.format_combo)
+        fmt_col.addWidget(self._combo_tile(self.format_combo, "#8b5cf6"))
         save_row.addLayout(fmt_col, 7)
 
         dir_col = QVBoxLayout(); dir_col.setSpacing(6)
@@ -4191,6 +4216,35 @@ class StreamDialog(DownloaderDialogBase):
         )
         layout.addWidget(lbl); layout.addStretch()
         return layout
+
+    def _combo_tile(self, combo, tone_color):
+        """Tile-styled frame (same as Save in) around a transparent combo, with
+        a real SVG chevron (Qt's CSS-triangle arrow renders as a smudge)."""
+        t = self.theme
+        frame = QFrame()
+        frame.setStyleSheet(
+            f"background: {t['input_bg']}; border: 1px solid {t['border']}; "
+            f"border-radius: 10px;"
+        )
+        h = QHBoxLayout(frame)
+        h.setContentsMargins(10, 6, 6, 6)
+        h.setSpacing(4)
+        combo.setStyleSheet(_dialog_combo_inline_qss(t, tone_color, hide_arrow=True))
+        combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        _style_combo_popup(combo, t, tone_color)
+        h.addWidget(combo, 1)
+        chevron = QPushButton()
+        chevron.setCursor(Qt.CursorShape.PointingHandCursor)
+        chevron.setFlat(True)
+        chevron.setFixedSize(28, 28)
+        chevron.setIcon(QIcon(_render_svg_str_pixmap(_TILE_SVG_CHEVRON_DOWN, tone_color, size=18)))
+        chevron.setIconSize(QSize(18, 18))
+        chevron.setStyleSheet(
+            "QPushButton { background: transparent; border: none; padding: 0; }"
+            " QPushButton:hover { background: rgba(139,92,246,0.12); border-radius: 6px; }")
+        chevron.clicked.connect(combo.showPopup)
+        h.addWidget(chevron)
+        return frame
 
     def _audio_mode(self):
         return getattr(self, "format_combo", None) is not None and \
@@ -4945,6 +4999,7 @@ class StreamDialog(DownloaderDialogBase):
             self.force_dl_btn.setVisible(True)
             self.stop_btn.setVisible(False)
             self.download_btn.setVisible(False)
+            self._bg_needs_attention()
         # Stale yt-dlp on YouTube/Facebook — offer in-app update button
         elif label_msg == "__update_ytdlp__":
             self.progress.mark_error("yt-dlp out of date")
@@ -4952,6 +5007,7 @@ class StreamDialog(DownloaderDialogBase):
             self.update_ytdlp_btn.setVisible(True)
             self.stop_btn.setVisible(False)
             self.download_btn.setVisible(True)
+            self._bg_needs_attention()
         # Facebook paste hint -- show input row so user can paste link
         elif 'Paste the video link' in label_msg or 'Paste the reel link' in label_msg:
             self.progress.mark_error(label_msg)
@@ -4968,6 +5024,7 @@ class StreamDialog(DownloaderDialogBase):
             self.paste_input.setFocus()
             self.stop_btn.setVisible(False)
             self.download_btn.setVisible(False)
+            self._bg_needs_attention()
         else:
             self.progress.mark_error(label_msg)
             self._set_status("ERROR", "error")
@@ -8479,6 +8536,12 @@ def _menu_glyph_paint(p, kind, x, y):
         pa = QPainterPath(); pa.moveTo(x + 2.5, y + 11.5); pa.cubicTo(x + 4.5, y + 9.5, x + 3.5, y + 2.5, x + 8, y + 2.5)
         pa.cubicTo(x + 12.5, y + 2.5, x + 11.5, y + 9.5, x + 13.5, y + 11.5); pa.closeSubpath(); p.drawPath(pa)
         p.setBrush(QColor("#a16207")); p.drawEllipse(QPointF(x + 8, y + 13.3), 1.5, 1.2)
+    elif kind == "silent":        # grey bell, red slash = downloads run quietly
+        p.setPen(QPen(QColor("#475569"), 1)); p.setBrush(vg(y + 2, y + 13, "#e2e8f0", "#94a3b8"))
+        pa = QPainterPath(); pa.moveTo(x + 2.5, y + 11.5); pa.cubicTo(x + 4.5, y + 9.5, x + 3.5, y + 2.5, x + 8, y + 2.5)
+        pa.cubicTo(x + 12.5, y + 2.5, x + 11.5, y + 9.5, x + 13.5, y + 11.5); pa.closeSubpath(); p.drawPath(pa)
+        p.setBrush(QColor("#475569")); p.drawEllipse(QPointF(x + 8, y + 13.3), 1.5, 1.2)
+        p.setPen(rpen("#dc2626", 1.6)); p.drawLine(QPointF(x + 2.5, y + 2), QPointF(x + 13.5, y + 14))
     elif kind == "power":
         cx, cy = ball("#fca5a5", "#dc2626")
         p.drawArc(QRectF(cx - 3.4, cy - 3, 6.8, 6.8), 130 * 16, -260 * 16); p.drawLine(QPointF(cx, cy - 4.2), QPointF(cx, cy - .4))
@@ -8975,6 +9038,10 @@ class DownloadManager(QMainWindow):
         self._settings = load_settings()
         self.dark_mode = self._settings.get("dark_mode", False)
         self.notify_enabled = self._settings.get("notifications", True)
+        # Silent downloads: the download window disappears as soon as the
+        # download starts; progress lives in the main list only.
+        self.silent_downloads = self._settings.get("silent_downloads", False)
+        self._dl_windows = {}          # url -> its downloader dialog
         # Session-only: deliberately not persisted so a forgotten toggle can't
         # unexpectedly power off the machine on a later launch.
         self.shutdown_on_finish = False
@@ -9731,6 +9798,13 @@ class DownloadManager(QMainWindow):
         self._notif_action.setChecked(self.notify_enabled)
         self._notif_action.triggered.connect(self._toggle_notifications)
         view_menu.addAction(self._notif_action)
+        self._silent_action = QAction("Silent Downloads", self)
+        self._silent_action.setCheckable(True)
+        self._silent_action.setChecked(self.silent_downloads)
+        self._silent_action.setToolTip("After you click Download, the download window "
+                                       "closes and the download carries on in the list")
+        self._silent_action.triggered.connect(self._toggle_silent_downloads)
+        view_menu.addAction(self._silent_action)
         self._shutdown_action = QAction("Shut Down When Downloads Finish", self)
         self._shutdown_action.setCheckable(True)
         self._shutdown_action.setChecked(self.shutdown_on_finish)
@@ -9765,6 +9839,7 @@ class DownloadManager(QMainWindow):
 
         for _act, _glyph in ((yt_action, "youtube"), (quit_action, "quit"),
                              (self._dark_action, "moon"), (self._notif_action, "bell"),
+                             (self._silent_action, "silent"),
                              (self._shutdown_action, "power"), (reset_cols_action, "columns"),
                              (deps_action, "deps"), (about_action, "info")):
             GlossMenu.tag(_act, _glyph)
@@ -10510,6 +10585,52 @@ class DownloadManager(QMainWindow):
         save_settings(self._settings)
         self._apply_theme()
 
+    def _toggle_silent_downloads(self):
+        self.silent_downloads = not self.silent_downloads
+        self._silent_action.setChecked(self.silent_downloads)
+        self._settings["silent_downloads"] = self.silent_downloads
+        save_settings(self._settings)
+        self._show_toast("Silent downloads on: windows close once a download starts"
+                         if self.silent_downloads else
+                         "Silent downloads off: download windows stay open")
+
+    def _wire_background(self, dialog):
+        """Give a downloader dialog its "Run in Background" button and the
+        Silent Downloads behaviour. Hidden dialogs keep downloading; a finished
+        or cancelled one closes itself without ever showing again, while one
+        that failed comes back so its Retry / Update buttons can be used."""
+        btn = QPushButton("Run in Background")
+        btn.setStyleSheet(_dialog_btn_qss(dialog.theme, "secondary"))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Hide this window. The download keeps going and its "
+                       "progress shows in LDM's list.")
+        btn.setVisible(False)
+        btn.clicked.connect(dialog.send_to_background)
+        dialog.footer_layout.insertWidget(0, btn)
+        dialog._bg_btn = btn
+
+        def _started(url, _name, _folder):
+            self._dl_windows[url] = dialog
+            btn.setVisible(True)
+            if self.silent_downloads:
+                QTimer.singleShot(250, dialog.send_to_background)
+
+        def _finished(url, msg):
+            btn.setVisible(False)
+            if not dialog._backgrounded:
+                return
+            if msg in ("Finished", "Cancelled") or msg.startswith("Error: Cancelled"):
+                if self._dl_windows.get(url) is dialog:
+                    self._dl_windows.pop(url, None)
+                QTimer.singleShot(0, dialog.close)
+            else:
+                dialog.bring_back()
+
+        dialog.download_started.connect(_started)
+        dialog.download_finished.connect(_finished)
+        dialog.finished.connect(lambda *_: [self._dl_windows.pop(u, None) for u, d
+                                            in list(self._dl_windows.items()) if d is dialog])
+
     def _toggle_notifications(self):
         self.notify_enabled = not self.notify_enabled
         self._notif_action.setChecked(self.notify_enabled)
@@ -11003,7 +11124,8 @@ class DownloadManager(QMainWindow):
         if not hasattr(self, '_yt_dialogs'):
             self._yt_dialogs = []
         self._yt_dialogs.append(dialog)
-        self._yt_dialogs = [d for d in self._yt_dialogs if d.isVisible() or d is dialog]
+        self._yt_dialogs = [d for d in self._yt_dialogs if d.isVisible() or d is dialog or d._backgrounded]
+        self._wire_background(dialog)
         dialog.finished.connect(lambda: self._yt_dialogs.remove(dialog) if dialog in self._yt_dialogs else None)
         dialog.show()
         return dialog
@@ -11043,7 +11165,8 @@ class DownloadManager(QMainWindow):
         if not hasattr(self, '_stream_dialogs'):
             self._stream_dialogs = []
         self._stream_dialogs.append(dialog)
-        self._stream_dialogs = [d for d in self._stream_dialogs if d.isVisible() or d is dialog]
+        self._stream_dialogs = [d for d in self._stream_dialogs if d.isVisible() or d is dialog or d._backgrounded]
+        self._wire_background(dialog)
         dialog.finished.connect(lambda: self._stream_dialogs.remove(dialog) if dialog in self._stream_dialogs else None)
         dialog.show()
         if autostart:
@@ -11099,7 +11222,8 @@ class DownloadManager(QMainWindow):
         if not hasattr(self, '_core_dialogs'):
             self._core_dialogs = []
         self._core_dialogs.append(dialog)
-        self._core_dialogs = [d for d in self._core_dialogs if d.isVisible() or d is dialog]
+        self._core_dialogs = [d for d in self._core_dialogs if d.isVisible() or d is dialog or d._backgrounded]
+        self._wire_background(dialog)
         dialog.finished.connect(lambda: self._core_dialogs.remove(dialog) if dialog in self._core_dialogs else None)
         dialog.show()
         if autostart:
@@ -11502,6 +11626,10 @@ class DownloadManager(QMainWindow):
         resume_act = None
         if status not in ("Finished", "File Missing", "Downloading"):
             resume_act = menu.add("Resume Download", "resume")
+        show_win_act = None
+        _win = self._dl_windows.get(url) if url else None
+        if _win is not None and not _win.isVisible():
+            show_win_act = menu.add("Show Download Window", "open")
         copy_link_act = menu.add("Copy Download Link", "copy", "Ctrl+C")
         copy_link_act.setEnabled(bool(url))
         # Copy Error — only for error statuses
@@ -11541,6 +11669,8 @@ class DownloadManager(QMainWindow):
             QApplication.clipboard().setText(status)
         elif resume_act and action == resume_act:
             self._resume_download(row)
+        elif show_win_act and action == show_win_act:
+            _win.bring_back()
 
     def _on_current_row(self, fn):
         row = self.table.currentRow()
