@@ -8,7 +8,7 @@ on:
       version:
         description: 'Version string shown in the app bundle'
         required: true
-        default: '3.1.0'
+        default: '3.1.1'
   push:
     tags: ['v*']
 
@@ -47,6 +47,15 @@ jobs:
           kill $PID || true
           [ $ok = 1 ] || { echo "bridge never answered"; exit 1; }
           ls ~/.config/ldm || true
+          echo "--- ~/Library/Logs/Ferospark LDM/ldm.log"
+          grep -q "Ferospark LDM starting" ~/Library/Logs/"Ferospark LDM"/ldm.log || { echo "log file not written"; exit 1; }
+          head -5 ~/Library/Logs/"Ferospark LDM"/ldm.log
+      - name: Self-test (yt-dlp-ejs, MP3 encode, HTTP + yt-dlp downloads)
+        run: |
+          APP="dist/Ferospark LDM.app"
+          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/Ferospark LDM" --selftest "$RUNNER_TEMP/st" || rc=$?
+          cat "$RUNNER_TEMP/st/selftest.txt"
+          exit ${rc:-0}
       - uses: actions/upload-artifact@v4
         with:
           name: Ferospark_LDM-macOS-arm64

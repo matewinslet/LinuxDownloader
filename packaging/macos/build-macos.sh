@@ -9,7 +9,7 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VER="${VER:-3.1.0}"
+VER="${VER:-3.1.1}"
 APP_NAME="Ferospark LDM"
 WORK="$SRC_DIR/build/macos"
 rm -rf "$WORK" "$SRC_DIR/dist/$APP_NAME.app"
@@ -23,6 +23,9 @@ python3 -m venv venv
 . venv/bin/activate
 pip install -q --upgrade pip
 pip install -q -r "$SRC_DIR/packaging/requirements.txt" pyinstaller
+# Recorded so LDM can tell whether a yt-dlp it downloaded later is newer.
+python -c "import yt_dlp.version as v; print(v.__version__)" > ytdlp_bundled.txt
+python -c "import yt_dlp_ejs" || { echo "ERROR: yt-dlp-ejs missing (YouTube would break)"; exit 1; }
 
 echo "==> App icon (.icns)"
 mkdir -p ldm.iconset
@@ -43,8 +46,10 @@ pyinstaller --noconfirm --clean --windowed \
   --add-data "$SRC_DIR/assets:assets" \
   --add-data "$SRC_DIR/icons:icons" \
   --add-data "$SRC_DIR/fonts:fonts" \
+  --add-data "$WORK/ytdlp_bundled.txt:." \
   --collect-all curl_cffi \
   --collect-all yt_dlp \
+  --collect-all yt_dlp_ejs \
   --hidden-import PyQt6.QtSvg \
   --distpath "$WORK/dist" --workpath "$WORK/pyi" --specpath "$WORK" \
   "$SRC_DIR/download_manager.py"

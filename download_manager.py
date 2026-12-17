@@ -20,14 +20,66 @@ try:
 except ImportError:
     _HAS_AES = False
 # Packaged builds can't pip-upgrade their bundled yt-dlp, so "Update yt-dlp"
-# downloads the newest wheel next to the config instead; a wheel is a zip and
-# imports straight off sys.path, ahead of the bundled copy.
+# (and the once-a-day background check) downloads the newest wheels next to the
+# config instead; a wheel is a zip and imports straight off sys.path, ahead of
+# the bundled copy. yt-dlp-ejs (YouTube's JS challenge solver scripts) is pinned
+# to the yt-dlp release, so the two are always updated together.
 _YTDLP_OVERRIDE = os.path.join(
     (os.environ.get("LOCALAPPDATA") if sys.platform == "win32" else None)
     or os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
     "ldm", "yt-dlp-latest.whl")
-if getattr(sys, "frozen", False) and os.path.isfile(_YTDLP_OVERRIDE):
-    sys.path.insert(0, _YTDLP_OVERRIDE)
+_EJS_OVERRIDE = os.path.join(os.path.dirname(_YTDLP_OVERRIDE), "yt-dlp-ejs-latest.whl")
+_YTDLP_OVERRIDE_USED = False
+
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def _override_is_newer():
+    """Use the downloaded yt-dlp only while it is newer than the one bundled in
+    this build (a freshly installed LDM may ship a newer one); a stale override
+    is deleted. The build writes its bundled version to ytdlp_bundled.txt."""
+    try:
+        import zipfile
+        with zipfile.ZipFile(_YTDLP_OVERRIDE) as z:
+            m = re.search(r"__version__\s*=\s*'([^']+)'", z.read("yt_dlp/version.py").decode())
+        over = m.group(1)
+    except Exception:
+        over = None
+    try:
+        with open(os.path.join(getattr(sys, "_MEIPASS", ""), "ytdlp_bundled.txt")) as f:
+            bundled = f.read().strip()
+    except OSError:
+        bundled = None
+    if over and (not bundled or _ver_tuple(over) > _ver_tuple(bundled)):
+        return True
+    for _whl in (_YTDLP_OVERRIDE, _EJS_OVERRIDE):
+        try:
+            os.remove(_whl)
+        except OSError:
+            pass
+    return False
+
+
+if getattr(sys, "frozen", False) and os.path.isfile(_YTDLP_OVERRIDE) and _override_is_newer():
+    for _whl in (_EJS_OVERRIDE, _YTDLP_OVERRIDE):
+        if os.path.isfile(_whl):
+            sys.path.insert(0, _whl)
+    try:
+        import yt_dlp
+        _YTDLP_OVERRIDE_USED = True
+    except Exception:
+        # A broken download must never stop LDM from starting: drop the
+        # override and fall back to the bundled yt-dlp.
+        sys.path[:] = [x for x in sys.path if x not in (_YTDLP_OVERRIDE, _EJS_OVERRIDE)]
+        for _m in [m for m in sys.modules if m == "yt_dlp" or m.startswith(("yt_dlp.", "yt_dlp_ejs"))]:
+            del sys.modules[_m]
+        for _whl in (_YTDLP_OVERRIDE, _EJS_OVERRIDE):
+            try:
+                os.remove(_whl)
+            except OSError:
+                pass
 import yt_dlp
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse, unquote
@@ -65,6 +117,8 @@ def open_path(path):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# Where the log file lives on platforms that keep one (None = terminal only).
+LOG_FILE = None
 if IS_WIN:
     # A windowed (no-console) build has no stdout/stderr at all; yt-dlp and our
     # own prints would raise on them. Send both to a log file instead.
@@ -72,9 +126,11 @@ if IS_WIN:
         try:
             _logdir = os.path.join(os.environ.get("LOCALAPPDATA") or HOME, "ldm")
             os.makedirs(_logdir, exist_ok=True)
-            _log = open(os.path.join(_logdir, "ldm.log"), "w",
+            LOG_FILE = os.path.join(_logdir, "ldm.log")
+            _log = open(LOG_FILE, "w",
                         encoding="utf-8", errors="replace", buffering=1)
         except OSError:
+            LOG_FILE = None
             _log = open(os.devnull, "w")
         if sys.stdout is None:
             sys.stdout = _log
@@ -106,6 +162,103 @@ if IS_WIN:
                os.path.join(HOME, ".deno", "bin")]
     os.environ["PATH"] = os.pathsep.join(
         [d for d in _wextra if os.path.isdir(d)] + [os.environ.get("PATH", "")])
+
+class _TeeStream:
+    """Writes to the log file and, when there is one, the original stream."""
+    def __init__(self, orig, log):
+        self._orig, self._log = orig, log
+
+    def write(self, data):
+        for f in (self._orig, self._log):
+            if f is not None:
+                try:
+                    f.write(data)
+                except Exception:
+                    pass
+        return len(data)
+
+    def flush(self):
+        for f in (self._orig, self._log):
+            if f is not None:
+                try:
+                    f.flush()
+                except Exception:
+                    pass
+
+    def fileno(self):
+        return self._log.fileno()
+
+    def isatty(self):
+        return False
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+
+if IS_MAC:
+    # A Finder-launched .app has no visible console, so everything LDM and
+    # yt-dlp print goes to ~/Library/Logs/Ferospark LDM/ldm.log (the previous
+    # run is kept as ldm.prev.log). Help > Show Log File reveals it in Finder,
+    # so a user can send it when something fails.
+    try:
+        _logdir = os.path.join(HOME, "Library", "Logs", "Ferospark LDM")
+        os.makedirs(_logdir, exist_ok=True)
+        LOG_FILE = os.path.join(_logdir, "ldm.log")
+        if os.path.exists(LOG_FILE):
+            os.replace(LOG_FILE, os.path.join(_logdir, "ldm.prev.log"))
+        _log = open(LOG_FILE, "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stdout = _TeeStream(sys.stdout, _log)
+        sys.stderr = _TeeStream(sys.stderr, _log)
+        import faulthandler
+        faulthandler.enable(file=_log)
+    except Exception:
+        LOG_FILE = None
+
+
+def log_line(msg):
+    """Timestamped line for the log (stdout; the log file on Mac/Windows)."""
+    try:
+        print(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg), flush=True)
+    except Exception:
+        pass
+
+
+class _YtDlpLogger:
+    """Routes yt-dlp's own messages (version header, extractor steps, warnings,
+    full errors) into the log. The dialogs only ever show a one-line summary."""
+    def debug(self, msg):
+        if msg.startswith("[download]") and "%" in msg:
+            return                       # per-chunk progress; far too chatty
+        log_line(f"[yt-dlp] {msg}")
+
+    def info(self, msg):
+        self.debug(msg)
+
+    def warning(self, msg):
+        log_line(f"[yt-dlp] WARNING: {msg}")
+
+    def error(self, msg):
+        log_line(f"[yt-dlp] {msg}")
+
+
+def ytdlp_log_opts():
+    """yt-dlp options that send its verbose output to the log file. Only where
+    a log file exists (packaged Mac/Windows) or LDM_YTDLP_LOG=1 is set; the
+    Linux terminal build stays quiet as before."""
+    if LOG_FILE is None and not os.environ.get("LDM_YTDLP_LOG"):
+        return {}
+    return {"logger": _YtDlpLogger(), "verbose": True, "noprogress": True}
+
+
+def ytdlp_fallback_opts():
+    """If YouTube's challenge-solver scripts (the yt-dlp-ejs package) are
+    missing or don't match the running yt-dlp, let yt-dlp fetch the right ones
+    from its GitHub. (_ensure_ytdlp_config's config-file flag only reaches the
+    yt-dlp *command*; LDM calls yt-dlp as a library, which ignores it.)"""
+    return {"remote_components": ["ejs:github"]}
+
+
 # Firefox's profile root on macOS (profiles live under Profiles/<name>).
 _MAC_FF_ROOT = os.path.join(HOME, "Library", "Application Support", "Firefox")
 if IS_MAC:
@@ -2599,122 +2752,138 @@ class FetchFormatsThread(QThread):
 
     def run(self):
         try:
-            print(f"[YT-FETCH] URL: {self.url}", flush=True)
-            ydl_opts = {
-                'quiet': True,
-                'no_warnings': True,
-                'noplaylist': True,
-                'http_headers': {'User-Agent': HEADERS['User-Agent']},
-                **cookie_opts(),
-                **impersonate_opts(self.url),
-            }
-            print("[YT-FETCH] Calling extract_info...", flush=True)
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(self.url, download=False)
-                if info is None:
-                    self.error.emit("Could not fetch video info")
-                    return
-                title = info.get('title', 'video')
-                print(f"[YT-FETCH] Success: {title}", flush=True)
-                duration = info.get('duration') or 0
-                formats = info.get('formats') or []
-
-                def _fmt_bytes(f):
-                    sz = f.get('filesize') or f.get('filesize_approx')
-                    if sz:
-                        return int(sz)
-                    tbr = f.get('tbr')  # kbps (total bitrate)
-                    if tbr and duration:
-                        return int(tbr * 1000 * duration / 8)
-                    return None
-
-                # Best audio (we always merge an audio track for non-progressive video)
-                audio_only = [
-                    f for f in formats
-                    if (f.get('vcodec') in (None, 'none'))
-                    and (f.get('acodec') and f.get('acodec') != 'none')
-                ]
-                audio_bytes = 0
-                audio_kbps  = 0
-                if audio_only:
-                    best_aud = max(audio_only, key=lambda f: f.get('abr') or 0)
-                    audio_bytes = _fmt_bytes(best_aud) or 0
-                    abr = best_aud.get('abr') or best_aud.get('tbr')
-                    if abr:
-                        audio_kbps = int(round(abr))
-                    elif audio_bytes and duration:
-                        audio_kbps = int(round(audio_bytes * 8 / duration / 1000))
-
-                # Per-height best video format size
-                heights = set()
-                size_by_height = {}
-                video_fmts = [
-                    f for f in formats
-                    if f.get('vcodec') and f.get('vcodec') != 'none'
-                ]
-                grouped = {}
-                for f in video_fmts:
-                    h = f.get('height')
-                    if isinstance(h, int) and h > 0:
-                        heights.add(h)
-                        grouped.setdefault(h, []).append(f)
-                for h, fmts in grouped.items():
-                    best = max(fmts, key=lambda f: f.get('tbr') or 0)
-                    vsize = _fmt_bytes(best)
-                    if not vsize:
-                        continue
-                    is_progressive = (
-                        best.get('acodec') and best.get('acodec') != 'none'
-                    )
-                    size_by_height[h] = (
-                        vsize if is_progressive else vsize + audio_bytes
-                    )
-
-                # What yt-dlp will really download for each quality card —
-                # its default sort prefers AV1/VP9 over the fatter H.264 stream,
-                # so "biggest bitrate at this height" overstated sizes (~2.4x).
-                picks = {}
-                for _qid, _sub, _sz, cap in YouTubeDialog.QUALITIES:
-                    try:
-                        sel = ydl.build_format_selector(yt_video_format_spec(cap))
-                        chosen = next(iter(ydl._select_formats(formats, sel)), None)
-                    except Exception as e:
-                        print(f"[YT-FETCH] selector for {cap}p failed: {e}", flush=True)
-                        chosen = None
-                    if not chosen:
-                        continue
-                    parts = chosen.get('requested_formats') or [chosen]
-                    sizes = [_fmt_bytes(f) for f in parts]
-                    vpart = next((f for f in parts
-                                  if f.get('vcodec') not in (None, 'none')), chosen)
-                    picks[cap] = {
-                        'bytes':  sum(sizes) if all(sizes) else None,
-                        'height': vpart.get('height') or chosen.get('height'),
-                        'fps':    vpart.get('fps') or chosen.get('fps'),
-                        'codec':  _yt_codec_name(vpart.get('vcodec')),
-                    }
-
-                payload = {
-                    'picks':         picks,
-                    'title':         title,
-                    'channel':       info.get('uploader') or info.get('channel') or '',
-                    'duration':      duration,
-                    'view_count':    info.get('view_count') or 0,
-                    'upload_date':   info.get('upload_date') or '',
-                    'thumbnail':     info.get('thumbnail') or '',
-                    'video_id':      info.get('id') or '',
-                    'heights':       sorted(heights, reverse=True),
-                    'size_by_height': size_by_height,
-                    'audio_bytes':   audio_bytes,
-                    'audio_kbps':    audio_kbps,
-                    'has_subs':      bool(info.get('subtitles') or info.get('automatic_captions')),
-                    'categories':    info.get('categories') or [],
-                }
-                self.info_ready.emit(payload)
-                self.formats_ready.emit(title)
+            self._run()
+            return
         except Exception as e:
-            print(f"[YT-FETCH ERROR] {e}", flush=True)
-            self.error.emit(str(e)[:200])
+            err = str(e)
+        if cookie_opts():
+            # Browser cookies can be the problem themselves (unreadable Firefox
+            # profile, a flagged session): try once without them.
+            log_line(f"[YT-FETCH] failed with cookies: {err} — retrying without cookies")
+            try:
+                self._run(use_cookies=False)
+                return
+            except Exception as e2:
+                log_line(f"[YT-FETCH] without cookies also failed: {e2}")
+        log_line(f"[YT-FETCH ERROR] {err}")
+        self.error.emit(err[:200])
+
+    def _run(self, use_cookies=True):
+        log_line(f"[YT-FETCH] URL: {self.url}  yt-dlp {yt_dlp.version.__version__}"
+                 f"{' (updated copy)' if _YTDLP_OVERRIDE_USED else ''}"
+                 f"  cookies={'yes' if use_cookies and cookie_opts() else 'no'}")
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'noplaylist': True,
+            'http_headers': {'User-Agent': HEADERS['User-Agent']},
+            **(cookie_opts() if use_cookies else {}),
+            **impersonate_opts(self.url),
+            **ytdlp_fallback_opts(),
+            **ytdlp_log_opts(),
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(self.url, download=False)
+            if info is None:
+                raise Exception("Could not fetch video info")
+            title = info.get('title', 'video')
+            log_line(f"[YT-FETCH] Success: {title}")
+            duration = info.get('duration') or 0
+            formats = info.get('formats') or []
+
+            def _fmt_bytes(f):
+                sz = f.get('filesize') or f.get('filesize_approx')
+                if sz:
+                    return int(sz)
+                tbr = f.get('tbr')  # kbps (total bitrate)
+                if tbr and duration:
+                    return int(tbr * 1000 * duration / 8)
+                return None
+
+            # Best audio (we always merge an audio track for non-progressive video)
+            audio_only = [
+                f for f in formats
+                if (f.get('vcodec') in (None, 'none'))
+                and (f.get('acodec') and f.get('acodec') != 'none')
+            ]
+            audio_bytes = 0
+            audio_kbps  = 0
+            if audio_only:
+                best_aud = max(audio_only, key=lambda f: f.get('abr') or 0)
+                audio_bytes = _fmt_bytes(best_aud) or 0
+                abr = best_aud.get('abr') or best_aud.get('tbr')
+                if abr:
+                    audio_kbps = int(round(abr))
+                elif audio_bytes and duration:
+                    audio_kbps = int(round(audio_bytes * 8 / duration / 1000))
+
+            # Per-height best video format size
+            heights = set()
+            size_by_height = {}
+            video_fmts = [
+                f for f in formats
+                if f.get('vcodec') and f.get('vcodec') != 'none'
+            ]
+            grouped = {}
+            for f in video_fmts:
+                h = f.get('height')
+                if isinstance(h, int) and h > 0:
+                    heights.add(h)
+                    grouped.setdefault(h, []).append(f)
+            for h, fmts in grouped.items():
+                best = max(fmts, key=lambda f: f.get('tbr') or 0)
+                vsize = _fmt_bytes(best)
+                if not vsize:
+                    continue
+                is_progressive = (
+                    best.get('acodec') and best.get('acodec') != 'none'
+                )
+                size_by_height[h] = (
+                    vsize if is_progressive else vsize + audio_bytes
+                )
+
+            # What yt-dlp will really download for each quality card —
+            # its default sort prefers AV1/VP9 over the fatter H.264 stream,
+            # so "biggest bitrate at this height" overstated sizes (~2.4x).
+            picks = {}
+            for _qid, _sub, _sz, cap in YouTubeDialog.QUALITIES:
+                try:
+                    sel = ydl.build_format_selector(yt_video_format_spec(cap))
+                    chosen = next(iter(ydl._select_formats(formats, sel)), None)
+                except Exception as e:
+                    print(f"[YT-FETCH] selector for {cap}p failed: {e}", flush=True)
+                    chosen = None
+                if not chosen:
+                    continue
+                parts = chosen.get('requested_formats') or [chosen]
+                sizes = [_fmt_bytes(f) for f in parts]
+                vpart = next((f for f in parts
+                              if f.get('vcodec') not in (None, 'none')), chosen)
+                picks[cap] = {
+                    'bytes':  sum(sizes) if all(sizes) else None,
+                    'height': vpart.get('height') or chosen.get('height'),
+                    'fps':    vpart.get('fps') or chosen.get('fps'),
+                    'codec':  _yt_codec_name(vpart.get('vcodec')),
+                }
+
+            payload = {
+                'picks':         picks,
+                'title':         title,
+                'channel':       info.get('uploader') or info.get('channel') or '',
+                'duration':      duration,
+                'view_count':    info.get('view_count') or 0,
+                'upload_date':   info.get('upload_date') or '',
+                'thumbnail':     info.get('thumbnail') or '',
+                'video_id':      info.get('id') or '',
+                'heights':       sorted(heights, reverse=True),
+                'size_by_height': size_by_height,
+                'audio_bytes':   audio_bytes,
+                'audio_kbps':    audio_kbps,
+                'has_subs':      bool(info.get('subtitles') or info.get('automatic_captions')),
+                'categories':    info.get('categories') or [],
+            }
+            self.info_ready.emit(payload)
+            self.formats_ready.emit(title)
 
 
 def yt_video_format_spec(height=None):
@@ -2761,19 +2930,46 @@ class YouTubeDownloadThread(QThread):
         # Video + audio come down as separate streams; the size label sums them.
         self._done_bytes = 0
 
+    def _attempt(self, use_cookies):
+        opts = dict(self.ydl_opts)
+        opts['progress_hooks'] = [self.hook]
+        opts['noplaylist'] = True
+        if use_cookies:
+            opts.update(cookie_opts())
+        else:
+            opts.pop('cookiefile', None)
+            opts.pop('cookiesfrombrowser', None)
+        opts.update(impersonate_opts(self.url))
+        opts.update(ytdlp_fallback_opts())
+        opts.update(ytdlp_log_opts())
+        log_line(f"[YT-DL] {self.url}  format={opts.get('format')}  "
+                 f"yt-dlp {yt_dlp.version.__version__}"
+                 f"{' (updated copy)' if _YTDLP_OVERRIDE_USED else ''}  "
+                 f"cookies={'yes' if use_cookies and cookie_opts() else 'no'}")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(self.url, download=True)
+            if info is None:
+                raise Exception("Could not download video")
+
     def run(self):
         try:
-            self.ydl_opts['progress_hooks'] = [self.hook]
-            self.ydl_opts['noplaylist'] = True
-            self.ydl_opts.update(cookie_opts())
-            self.ydl_opts.update(impersonate_opts(self.url))
-            with yt_dlp.YoutubeDL(self.ydl_opts) as ydl:
-                info = ydl.extract_info(self.url, download=True)
-                if info is None:
-                    raise Exception("Could not download video")
+            try:
+                self._attempt(use_cookies=True)
+            except _YTCancelled:
+                raise
+            except Exception as e:
+                if not self.running or not cookie_opts() or not is_youtube_url(self.url):
+                    raise
+                # Stale/unreadable browser cookies break some downloads that
+                # work fine signed-out: retry once without them.
+                log_line(f"[YT-DL] failed with cookies: {e} — retrying without cookies")
+                self.log.emit("Retrying without browser cookies\u2026")
+                self._done_bytes = 0
+                self._attempt(use_cookies=False)
             if self._done_bytes:
                 total = format_size(self._done_bytes)
                 self.size_info.emit(f"{total} / {total}")
+            log_line(f"[YT-DL] finished: {self.url}")
             self.finished.emit("Finished")
         except _YTCancelled:
             self.finished.emit("Cancelled")
@@ -2783,6 +2979,7 @@ class YouTubeDownloadThread(QThread):
             if not self.running:
                 self.finished.emit("Cancelled")
             else:
+                log_line(f"[YT-DL ERROR] {self.url}: {e}")
                 self.finished.emit(f"Error: {str(e)[:80]}")
 
     def hook(self, d):
@@ -3690,6 +3887,10 @@ def _dialog_input_qss(theme):
 
 
 # ── Stream dialog ─────────────────────────────────────────────────────────────
+# Extensions swapped for .mp3 when a stream is saved as audio (anything else,
+# e.g. "Song.Title", is part of the name and kept).
+VIDEO_EXTS_FOR_NAME = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv",
+                       ".avi", ".m3u8", ".m4a", ".aac", ".opus", ".ogg", ".wav"}
 # Output paths of stream downloads currently running. Captured streams often
 # share a generic name (Watch_VID_<date>.mp4), and a name that's only *in
 # progress* isn't on disk yet, so the exists() check alone let two downloads
@@ -3814,6 +4015,18 @@ class StreamDialog(DownloaderDialogBase):
         as_col.addWidget(self.filename_edit)
         save_row.addLayout(as_col, 16)
 
+        # Format: keep the video, or save just the audio as an MP3.
+        fmt_col = QVBoxLayout(); fmt_col.setSpacing(6)
+        fmt_col.addLayout(self._field_label("Format"))
+        self.format_combo = QComboBox()
+        self.format_combo.addItem("Video (MP4)", "video")
+        self.format_combo.addItem("Audio (MP3)", "mp3")
+        self.format_combo.setStyleSheet(_dialog_input_qss(t))
+        self.format_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.format_combo.setToolTip("Audio (MP3) saves only the sound, as a 320 kbps MP3")
+        fmt_col.addWidget(self.format_combo)
+        save_row.addLayout(fmt_col, 7)
+
         dir_col = QVBoxLayout(); dir_col.setSpacing(6)
         dir_col.addLayout(self._field_label("Save in"))
         self.save_dir_edit = QLineEdit(os.path.join(HOME, "Downloads", "Videos"))
@@ -3822,6 +4035,11 @@ class StreamDialog(DownloaderDialogBase):
         dir_col.addWidget(self._dir_field(self.save_dir_edit, tone="violet"))
         save_row.addLayout(dir_col, 12)
         cl.addLayout(save_row)
+        if os.path.splitext(self.filename_edit.text())[1].lower() == ".mp3":
+            self.format_combo.setCurrentIndex(1)       # resuming an MP3 download
+            self._swap_format_paths(audio=True)
+        self.format_combo.currentIndexChanged.connect(
+            lambda _i: self._swap_format_paths(self._audio_mode()))
 
         # Live stats strip — colored dot + status label on the left, elapsed
         # clock on the right. Matches the design handoff (Stream window).
@@ -3973,6 +4191,30 @@ class StreamDialog(DownloaderDialogBase):
         )
         layout.addWidget(lbl); layout.addStretch()
         return layout
+
+    def _audio_mode(self):
+        return getattr(self, "format_combo", None) is not None and \
+            self.format_combo.currentData() == "mp3"
+
+    def _swap_format_paths(self, audio):
+        """Follow the Format choice: .mp3 <-> .mp4 on the name, and Music <->
+        Videos for the folder while it is still the default one."""
+        name = self.filename_edit.text().strip()
+        base, ext = os.path.splitext(name)
+        if audio and ext.lower() != ".mp3":
+            if ext.lower() not in VIDEO_EXTS_FOR_NAME:
+                base = name
+            self.filename_edit.setText(f"{base or 'audio'}.mp3")
+        elif not audio and ext.lower() == ".mp3":
+            self.filename_edit.setText(f"{base}.mp4")
+        videos = os.path.join(HOME, "Downloads", "Videos")
+        music = os.path.join(HOME, "Downloads", "Music")
+        cur = os.path.normpath(self.save_dir_edit.text().strip() or videos)
+        if audio and cur == os.path.normpath(videos):
+            self.save_dir_edit.setText(music)
+        elif not audio and cur == os.path.normpath(music):
+            self.save_dir_edit.setText(videos)
+        self.save_dir_edit.setCursorPosition(0)
 
     def _url_field(self, value, tone="violet"):
         t = self.theme
@@ -4312,10 +4554,22 @@ class StreamDialog(DownloaderDialogBase):
         # Accept the page URL OR a raw lulu CDN m3u8 (reverse-mapped to the page
         # URL) — pasting the CDN m3u8 alone fails on its short-lived session token.
         _lulu_page = luluvdo_page_from_url(self._url)
+        _audio = self._audio_mode()
+        if _audio and _lulu_page:
+            # The Lulu downloader muxes its own HLS; it has no audio-only path.
+            self.log_box.append("MP3 isn't available for this site \u2014 saving the video.")
+            self.format_combo.setCurrentIndex(0)
+            _audio = False
+        self.format_combo.setEnabled(False)
         user_name = self.filename_edit.text().strip()
         display_name = user_name or self._resolve_display_name(self._url, self._filename)
         base, ext = os.path.splitext(display_name)
-        if not ext:
+        if _audio:
+            if ext.lower() != ".mp3" and ext.lower() not in VIDEO_EXTS_FOR_NAME:
+                base = display_name
+            ext = ".mp3"
+            display_name = f"{base}{ext}"
+        elif not ext:
             ext = ".mp4"
             display_name = f"{base}{ext}"
         # If a file with this name already exists on disk it almost certainly
@@ -4427,6 +4681,16 @@ class StreamDialog(DownloaderDialogBase):
             # bail on the same servers we'd otherwise download from fine.
             'nocheckcertificate':  True,
         }
+        if _audio:
+            # Audio only: take the best audio (or the whole file when the site
+            # only has muxed streams) and let ffmpeg turn it into an MP3.
+            ydl_opts['format'] = 'bestaudio/best'
+            ydl_opts.pop('merge_output_format', None)
+            ydl_opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '320',
+            }]
         self.dl_thread = YouTubeDownloadThread(self._url, ydl_opts)
         self.dl_thread.progress.connect(self._on_progress)
         self.dl_thread.speed.connect(self._on_speed)
@@ -4597,6 +4861,7 @@ class StreamDialog(DownloaderDialogBase):
             self.stop_btn.setEnabled(True)
             self.stop_btn.setText("Stop")
             self.download_btn.setVisible(True)
+            self.format_combo.setEnabled(True)
             self._finished_reported = True
             self.download_finished.emit(self._url, "Cancelled")
             return
@@ -4772,31 +5037,114 @@ class _YtDlpUpdateThread(QThread):
             self.done.emit(False)
 
 
+def _pypi_wheel(name, version=None):
+    """(version, url, sha256) of a package's pure-Python wheel on PyPI."""
+    path = f"{name}/{version}" if version else name
+    r = requests.get(f"https://pypi.org/pypi/{path}/json", timeout=30)
+    r.raise_for_status()
+    meta = r.json()
+    wheel = next(u for u in meta["urls"]
+                 if u["packagetype"] == "bdist_wheel" and u["filename"].endswith("-py3-none-any.whl"))
+    return meta["info"]["version"], wheel["url"], wheel["digests"]["sha256"], meta["info"]
+
+
+def _fetch_wheel(url, sha256, dest):
+    r = requests.get(url, timeout=180)
+    r.raise_for_status()
+    data = r.content
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise RuntimeError("download was corrupted (checksum mismatch)")
+    tmp = dest + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    return tmp
+
+
 def _ytdlp_update_frozen(log):
-    """Packaged build (no pip): fetch the newest yt-dlp wheel from PyPI into
-    _YTDLP_OVERRIDE, which the next launch imports ahead of the bundled copy."""
-    import urllib.request
-    with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=30) as r:
-        meta = json.load(r)
-    ver = meta["info"]["version"]
+    """Packaged build (no pip): fetch the newest yt-dlp wheel — plus the
+    yt-dlp-ejs version it pins (YouTube's challenge solver) — from PyPI into
+    _YTDLP_OVERRIDE / _EJS_OVERRIDE, which the next launch imports ahead of the
+    bundled copies. Returns True when up to date or updated."""
+    ver, url, sha, info = _pypi_wheel("yt-dlp")
     if getattr(yt_dlp.version, "__version__", "") == ver:
         log(f"yt-dlp {ver} is already the newest version.")
         return True
-    wheel = next(u for u in meta["urls"]
-                 if u["packagetype"] == "bdist_wheel" and u["filename"].endswith("-py3-none-any.whl"))
+    pending = _pending_ytdlp_version()
+    if pending == ver:
+        log(f"yt-dlp {ver} is already downloaded — quit and reopen LDM to use it.")
+        return True
     log(f"Downloading yt-dlp {ver}…")
     os.makedirs(os.path.dirname(_YTDLP_OVERRIDE), exist_ok=True)
-    tmp = _YTDLP_OVERRIDE + ".part"
-    with urllib.request.urlopen(wheel["url"], timeout=120) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f)
-    h = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
-    if h != wheel["digests"]["sha256"]:
-        os.remove(tmp)
-        log("Download was corrupted (checksum mismatch); try again.")
-        return False
-    os.replace(tmp, _YTDLP_OVERRIDE)
-    log(f"Installed yt-dlp {ver}.")
+    parts = [(_fetch_wheel(url, sha, _YTDLP_OVERRIDE), _YTDLP_OVERRIDE)]
+    ejs_pin = None
+    for req in info.get("requires_dist") or []:
+        m = re.match(r'yt-dlp-ejs\s*==\s*([\w.]+)', req)
+        if m:
+            ejs_pin = m.group(1)
+            break
+    if ejs_pin:
+        try:
+            import yt_dlp_ejs
+            have = getattr(yt_dlp_ejs, "version", None) or getattr(
+                getattr(yt_dlp_ejs, "_version", None), "version", None)
+        except Exception:
+            have = None
+        if have != ejs_pin:
+            log(f"Downloading yt-dlp-ejs {ejs_pin} (YouTube challenge solver)…")
+            e_ver, e_url, e_sha, _ = _pypi_wheel("yt-dlp-ejs", ejs_pin)
+            parts.append((_fetch_wheel(e_url, e_sha, _EJS_OVERRIDE), _EJS_OVERRIDE))
+    for tmp, dest in parts:
+        os.replace(tmp, dest)
+    log(f"Installed yt-dlp {ver}. Quit and reopen LDM to use it.")
     return True
+
+
+def _pending_ytdlp_version():
+    """Version of a downloaded-but-not-yet-loaded yt-dlp wheel, or None."""
+    try:
+        import zipfile
+        with zipfile.ZipFile(_YTDLP_OVERRIDE) as z:
+            m = re.search(r"__version__\s*=\s*'([^']+)'", z.read("yt_dlp/version.py").decode())
+            return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+_YTDLP_CHECK_STAMP = os.path.join(os.path.dirname(_YTDLP_OVERRIDE), "yt-dlp-check.stamp")
+
+
+def ytdlp_background_update(notify=None):
+    """Packaged builds: once a day, quietly fetch a newer yt-dlp (YouTube breaks
+    old versions every few weeks). Runs on a daemon thread; nothing happens on
+    the Linux script install, which updates through pip."""
+    if not _FROZEN:
+        return
+    try:
+        if time.time() - os.path.getmtime(_YTDLP_CHECK_STAMP) < 20 * 3600:
+            return
+    except OSError:
+        pass
+
+    def _run():
+        time.sleep(15)                      # let start-up finish first
+        before = _pending_ytdlp_version()
+        try:
+            ok = _ytdlp_update_frozen(lambda m: log_line(f"[yt-dlp update] {m}"))
+        except Exception as e:
+            log_line(f"[yt-dlp update] check failed: {type(e).__name__}: {e}")
+            return
+        try:
+            os.makedirs(os.path.dirname(_YTDLP_CHECK_STAMP), exist_ok=True)
+            open(_YTDLP_CHECK_STAMP, "w").close()
+        except OSError:
+            pass
+        after = _pending_ytdlp_version()
+        if ok and after and after != before and notify:
+            try:
+                notify(after)
+            except Exception:
+                pass
+    threading.Thread(target=_run, daemon=True, name="ytdlp-update").start()
 
 
 class _ClickableFrame(QFrame):
@@ -4903,7 +5251,9 @@ class YouTubeDialog(DownloaderDialogBase):
 
         self._build_body()
         self._wire_footer()
-        self._select_format("video")
+        # YouTube Music links almost always mean "give me the song".
+        self._select_format("audio" if "music.youtube.com" in (prefill_url or "").lower()
+                            else "video")
         self._select_quality("1080p60")
         self._select_audio("mp3_320")
         self._refresh_summary()
@@ -9401,6 +9751,13 @@ class DownloadManager(QMainWindow):
         deps_action = QAction("Install Dependencies", self)
         deps_action.triggered.connect(self.install_dependencies)
         help_menu.addAction(deps_action)
+        log_action = None
+        if LOG_FILE:
+            # Packaged Mac/Windows builds: the log is the only way to see why
+            # a download failed, so make it one click to find and send.
+            log_action = QAction("Show Log File", self)
+            log_action.triggered.connect(lambda: open_and_select(LOG_FILE))
+            help_menu.addAction(log_action)
         help_menu.addSeparator()
         about_action = QAction("About", self)
         about_action.triggered.connect(self.show_about)
@@ -9411,6 +9768,8 @@ class DownloadManager(QMainWindow):
                              (self._shutdown_action, "power"), (reset_cols_action, "columns"),
                              (deps_action, "deps"), (about_action, "info")):
             GlossMenu.tag(_act, _glyph)
+        if log_action is not None:
+            GlossMenu.tag(log_action, "info")
         if getattr(self, "_autostart_action", None) is not None:
             GlossMenu.tag(self._autostart_action, "sunrise")
 
@@ -12351,6 +12710,26 @@ def _selftest(args):
             ok = False
             note(f"{tool}: FAIL {exe} {e}")
     note(f"safe name: {fs_safe_name('a:b?c*.mp4')!r} {fs_safe_name('CON.txt')!r}")
+    # YouTube's JS challenge solver scripts must be bundled (yt-dlp[default]).
+    try:
+        import yt_dlp_ejs
+        note(f"yt-dlp-ejs: OK {yt_dlp_ejs.version}")
+    except Exception as e:
+        ok = False
+        note(f"yt-dlp-ejs: FAIL {e!r}")
+    # MP3 support: the bundled ffmpeg must have the LAME encoder.
+    try:
+        mp3 = os.path.join(outdir, "tone.mp3")
+        subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                        "-c:a", "libmp3lame", "-b:a", "320k", mp3],
+                       capture_output=True, timeout=60, check=True)
+        good = os.path.getsize(mp3) > 1000
+        ok &= good
+        note(f"ffmpeg mp3 encode: {'OK' if good else 'FAIL'} {os.path.getsize(mp3)} bytes")
+    except Exception as e:
+        ok = False
+        note(f"ffmpeg mp3 encode: FAIL {e!r}")
     _app = QApplication.instance() or QApplication(["ldm-selftest"])
     url = args[1] if len(args) > 1 else \
         "https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/README.md"
@@ -12384,6 +12763,22 @@ def _selftest(args):
     except Exception as e:
         # YouTube often blocks datacenter IPs; report but don't fail on it.
         note(f"yt-dlp + ffmpeg merge: SKIPPED ({str(e)[:200]})")
+    # yt-dlp audio-only → MP3 (the YouTube dialog's "Audio only" path).
+    try:
+        aud = os.path.join(outdir, "ytaudio.%(ext)s")
+        with yt_dlp.YoutubeDL({"outtmpl": aud, "quiet": True, "no_warnings": True, "noprogress": True,
+                               "format": "bestaudio/best",
+                               "postprocessors": [{"key": "FFmpegExtractAudio",
+                                                   "preferredcodec": "mp3",
+                                                   "preferredquality": "320"}],
+                               "paths": {"temp": YT_DLP_TEMP_DIR},
+                               **ytdlp_fallback_opts()}) as y:
+            y.download(["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
+        got = [f for f in os.listdir(outdir) if f.startswith("ytaudio.")]
+        note(f"yt-dlp audio -> mp3: {'OK' if got == ['ytaudio.mp3'] else 'FAIL'} {got}")
+        ok &= got == ["ytaudio.mp3"]
+    except Exception as e:
+        note(f"yt-dlp audio -> mp3: SKIPPED ({str(e)[:200]})")
     note("RESULT: " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -12430,6 +12825,11 @@ if __name__ == "__main__":
             pass
     if "--selftest" in sys.argv:
         sys.exit(_selftest(sys.argv[sys.argv.index("--selftest") + 1:]))
+    log_line(f"Ferospark LDM starting: {sys.platform} frozen={_FROZEN} "
+             f"python={sys.version.split()[0]} yt-dlp={yt_dlp.version.__version__}"
+             f"{' (updated copy)' if _YTDLP_OVERRIDE_USED else ' (bundled)' if _FROZEN else ''} "
+             f"ffmpeg={shutil.which('ffmpeg')} deno={shutil.which('deno')} "
+             f"cookies={'cookies.txt' if os.path.exists(COOKIES_FILE) else 'firefox' if cookie_opts() else 'none'}")
     _ensure_ytdlp_config()
     _end_startup_feedback()
     background = BACKGROUND_FLAG in sys.argv
@@ -12450,6 +12850,14 @@ if __name__ == "__main__":
     app.setQuitOnLastWindowClosed(False)
     _load_dialog_fonts()
     window = DownloadManager()
+
+    class _YtdlpUpdated(QObject):
+        ready = pyqtSignal(str)      # emitted from the update thread, queued to the UI
+    _ytdlp_updated = _YtdlpUpdated()
+    _ytdlp_updated.ready.connect(lambda v: window._notify(
+        "YouTube support updated",
+        f"yt-dlp {v} is ready. Quit and reopen Ferospark LDM to use it."))
+    ytdlp_background_update(_ytdlp_updated.ready.emit)
     if IS_MAC:
         # Clicking the Dock icon while the window is parked in the menu-bar
         # tray should bring it back, like any Mac app.
