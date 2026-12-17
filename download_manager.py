@@ -565,6 +565,57 @@ def is_youtube_url(url):
     lower = url.lower()
     return any(x in lower for x in ["youtube.com/watch", "youtu.be/", "youtube.com/shorts"])
 
+# Music sites: a link to one of these means "give me the song", so it opens
+# the Stream Downloader already set to Audio (MP3), named after the track.
+_AUDIO_SITES = ("soundcloud.com", "bandcamp.com", "mixcloud.com",
+                "audiomack.com", "hearthis.at")
+
+
+def is_audio_site_url(url):
+    """A track / set / album page on a music site (not its CDN or home page)."""
+    try:
+        p = urlparse(url or "")
+    except Exception:
+        return False
+    host = (p.hostname or "").lower()
+    if not any(host == h or host.endswith("." + h) for h in _AUDIO_SITES):
+        return False
+    if host.startswith(("api", "cf-", "cdn")) or "sndcdn" in host:
+        return False
+    segs = [x for x in p.path.split("/") if x]
+    if host.endswith("bandcamp.com"):
+        return len(segs) >= 2 and segs[0] in ("track", "album")
+    if segs and segs[0].lower() in ("you", "discover", "search", "stream", "feed", "charts",
+                                    "upload", "settings", "messages", "notifications",
+                                    "pages", "jobs", "mobile", "imprint", "terms-of-use"):
+        return False
+    return len(segs) >= 2          # /artist/track, /artist/sets/name, …
+
+
+def is_audio_playlist_url(url):
+    """Several tracks behind one link: SoundCloud sets, Bandcamp albums,
+    Mixcloud/Audiomack playlists."""
+    path = (urlparse(url or "").path or "").lower()
+    return is_audio_site_url(url) and any(
+        k in path for k in ("/sets/", "/album/", "/playlist/", "/playlists/"))
+
+
+def audio_site_clean_url(url):
+    """Drop tracking query junk (?si=…, utm_*) but keep SoundCloud private-link
+    secret tokens, which live in the path."""
+    return (url or "").split("#", 1)[0].split("?", 1)[0]
+
+
+def audio_site_name(url):
+    """Placeholder name until the real title arrives: 'artist - track.mp3'."""
+    segs = [unquote(x).replace("-", " ").replace("_", " ")
+            for x in urlparse(url).path.split("/") if x]
+    segs = [x for x in segs if x not in ("track", "album", "sets", "song", "playlist")]
+    name = " - ".join(segs[:2]) if segs else "audio"
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "", name)
+    return re.sub(r"\s+", " ", name).strip()[:80] + ".mp3"
+
+
 def format_eta(seconds):
     if seconds <= 0 or seconds > 86400:
         return "—"
@@ -2989,8 +3040,15 @@ class YouTubeDownloadThread(QThread):
         def clean(s): return ansi_escape.sub('', s).strip()
         if d['status'] == 'downloading':
             p = clean(d.get('_percent_str', '0%')).replace('%', '').strip()
+            info = d.get('info_dict') or {}
+            idx, n = info.get('playlist_index'), info.get('n_entries') or info.get('playlist_count')
             try:
-                self.progress.emit(int(float(p)))
+                pct = float(p)
+                if idx and n and n > 1:
+                    # A set/album: one bar for the whole thing, not per track.
+                    pct = ((idx - 1) + pct / 100.0) * 100.0 / n
+                    p = f"{pct:.1f}% (track {idx}/{n})"
+                self.progress.emit(int(pct))
             except Exception:
                 pass
             speed_str = clean(d.get('_speed_str', '—'))
@@ -3009,7 +3067,9 @@ class YouTubeDownloadThread(QThread):
             self.log.emit(f"Downloading... {p}% at {speed_str}")
         elif d['status'] == 'finished':
             self._done_bytes += d.get('total_bytes') or d.get('downloaded_bytes') or 0
-            self.progress.emit(100)
+            info = d.get('info_dict') or {}
+            idx, n = info.get('playlist_index'), info.get('n_entries') or info.get('playlist_count')
+            self.progress.emit(int(idx * 100 / n) if idx and n and n > 1 else 100)
             self.eta.emit("—")
             self.log.emit("Processing / merging...")
 
@@ -3954,6 +4014,7 @@ class StreamDialog(DownloaderDialogBase):
     download_finished = pyqtSignal(str, str)
     download_name_updated = pyqtSignal(str, str, str)  # url, new_filename, new_path
     _lulu_probed      = pyqtSignal(bool, str)           # is_lulu, original error msg
+    _title_ready      = pyqtSignal(str)                 # music-site track/set title
 
     def __init__(self, parent=None, url="", filename="", page_referer="", dark=True,
                  resume=False, save_dir=None):
@@ -3972,6 +4033,8 @@ class StreamDialog(DownloaderDialogBase):
         self._force_retry  = False
         self._lulu_probe_done = False
         self._lulu_probed.connect(self._on_lulu_probed)
+        self._title_ready.connect(self._on_title_ready)
+        self._started = False
         self._finished_reported = False   # guards closeEvent from stomping Finished with Cancelled
         self._elapsed_start = None
         self._elapsed_timer = None
@@ -4061,10 +4124,16 @@ class StreamDialog(DownloaderDialogBase):
         save_row.addLayout(dir_col, 12)
         cl.addLayout(save_row)
         if os.path.splitext(self.filename_edit.text())[1].lower() == ".mp3":
-            self.format_combo.setCurrentIndex(1)       # resuming an MP3 download
+            self.format_combo.setCurrentIndex(1)       # music site, or resuming an MP3
             self._swap_format_paths(audio=True)
         self.format_combo.currentIndexChanged.connect(
             lambda _i: self._swap_format_paths(self._audio_mode()))
+        self._title_pending = False
+        self._waiting_for_title = False
+        if is_audio_site_url(self._url) and not self._resume:
+            self._placeholder_name = self.filename_edit.text()
+            self._title_pending = True
+            threading.Thread(target=self._fetch_title, daemon=True).start()
 
         # Live stats strip — colored dot + status label on the left, elapsed
         # clock on the right. Matches the design handoff (Stream window).
@@ -4216,6 +4285,46 @@ class StreamDialog(DownloaderDialogBase):
         )
         layout.addWidget(lbl); layout.addStretch()
         return layout
+
+    def _fetch_title(self):
+        """Music sites: look up the real track (or set/album) title so the file
+        isn't named after the URL slug. Cheap: no formats are resolved."""
+        try:
+            opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+                    "extract_flat": "in_playlist", **ytdlp_log_opts()}
+            with yt_dlp.YoutubeDL(opts) as y:
+                info = y.extract_info(self._url, download=False, process=False) or {}
+            title = (info.get("title") or "").strip()
+            artist = (info.get("uploader") or info.get("artist") or "").strip()
+            if title and artist and artist.lower() not in title.lower():
+                title = f"{artist} - {title}"
+        except Exception as e:
+            title = ""
+            log_line(f"[audio-site] title lookup failed for {self._url}: {e}")
+        try:
+            self._title_ready.emit(title)       # "" = lookup failed, keep the slug name
+        except RuntimeError:
+            pass                                # dialog already closed
+
+    def _on_title_ready(self, title):
+        self._title_pending = False
+        # Only replace our own placeholder: never a name the user typed, and
+        # never once the download has started.
+        safe = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "", title or "")[:120].strip()
+        if safe and not self._started and \
+                self.filename_edit.text() == getattr(self, "_placeholder_name", None):
+            self._placeholder_name = f"{safe}.mp3" if self._audio_mode() else f"{safe}.mp4"
+            self.filename_edit.setText(self._placeholder_name)
+            self.filename_edit.setCursorPosition(0)
+        if self._waiting_for_title:
+            self._waiting_for_title = False
+            self._start_download()
+
+    def _title_wait_timeout(self):
+        if self._waiting_for_title:             # lookup is slow: go with the slug name
+            self._waiting_for_title = False
+            self._title_pending = False
+            self._start_download()
 
     def _combo_tile(self, combo, tone_color):
         """Tile-styled frame (same as Save in) around a transparent combo, with
@@ -4607,6 +4716,18 @@ class StreamDialog(DownloaderDialogBase):
         # LuluHLSDownloadThread). yt-dlp/ffmpeg both 403 against this CDN.
         # Accept the page URL OR a raw lulu CDN m3u8 (reverse-mapped to the page
         # URL) — pasting the CDN m3u8 alone fails on its short-lived session token.
+        if self._title_pending and not self._started and \
+                self.filename_edit.text() == getattr(self, "_placeholder_name", None):
+            # Download clicked before the track title arrived: wait a moment
+            # (at most 10 s) so the file gets its real name.
+            if not self._waiting_for_title:
+                self._waiting_for_title = True
+                self.download_btn.setEnabled(False)
+                self._set_status("LOOKING UP TITLE\u2026", "retry")
+                QTimer.singleShot(10000, self._title_wait_timeout)
+            return
+        self.download_btn.setEnabled(True)
+        self._started = True
         _lulu_page = luluvdo_page_from_url(self._url)
         _audio = self._audio_mode()
         if _audio and _lulu_page:
@@ -4652,6 +4773,10 @@ class StreamDialog(DownloaderDialogBase):
                 _counter += 1
         display_name = fs_safe_name(display_name)
         base = os.path.splitext(display_name)[0]   # keep base in sync for outtmpl below
+        # SoundCloud set / Bandcamp album: one folder, one file per track.
+        _playlist = is_audio_playlist_url(self._url) and not _lulu_page
+        if _playlist:
+            display_name = base
         self.filename_edit.setText(display_name)
         http_hdrs = {'User-Agent': HEADERS['User-Agent']}
         # TikTok CDN requires Referer header to avoid 403
@@ -4735,6 +4860,9 @@ class StreamDialog(DownloaderDialogBase):
             # bail on the same servers we'd otherwise download from fine.
             'nocheckcertificate':  True,
         }
+        if _playlist:
+            ydl_opts['outtmpl'] = os.path.join(
+                folder, base, "%(playlist_index)02d - %(title)s.%(ext)s")
         if _audio:
             # Audio only: take the best audio (or the whole file when the site
             # only has muxed streams) and let ffmpeg turn it into an MP3.
@@ -12005,6 +12133,15 @@ class DownloadManager(QMainWindow):
                         filename=real_name or f"streamtape_{streamtape_file_id(_st)}.mp4",
                         referer=ref or "")
                     continue
+            # SoundCloud / Bandcamp / … link (right-click "Download with
+            # Linux Manager"), or the track's audio stream sniffed on its page:
+            # download the track itself as an MP3.
+            _music = url if is_audio_site_url(url) else (
+                referer if msg_type == "stream_hls" and is_audio_site_url(referer) else "")
+            if _music:
+                self.raise_(); self.activateWindow()
+                self.open_music_link(_music)
+                continue
             if msg_type == "youtube":
                 self.raise_()
                 self.activateWindow()
@@ -12086,12 +12223,21 @@ class DownloadManager(QMainWindow):
             self.url_input.setText(txt.splitlines()[0].strip())
         self.url_input.setFocus()
 
+    def open_music_link(self, url):
+        """Music-site page → Stream Downloader preset to Audio (MP3); the real
+        track title replaces the URL-slug name as soon as it is looked up."""
+        url = audio_site_clean_url(url)
+        return self.open_stream_dialog(url=url, filename=audio_site_name(url))
+
     def start_manual(self):
         url = self.url_input.text().strip()
         if not url:
             return
         if is_youtube_url(url):
             self.open_youtube_dialog(prefill_url=url)
+            return
+        if is_audio_site_url(url):
+            self.open_music_link(url)
             return
         # Bunkr download pages hide the file behind a signed-URL JS flow; resolve
         # it to the direct CDN link (with its real filename) and download that as
